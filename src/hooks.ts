@@ -1,0 +1,136 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { createBatchTools, editDiagnostic } from "./batch-tools.js";
+import { disposeWarmWorkers, prewarmWorker } from "./code-exec.js";
+import { INLINE_BYTES, redactJson, runDlpRedaction, spoolRedactedOutput, utf8Prefix, type Json } from "./dlp-spool.js";
+import { findPosixBash, guardPath, guardShell, GuardError } from "./guards.js";
+
+function guardedPiPath(cwd: string, path: unknown, read: boolean): string {
+  if (typeof path !== "string") throw new GuardError("A workspace path is required");
+  let normalized = path.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
+  if (normalized === "~") normalized = homedir();
+  else if (/^~[\\/]/.test(normalized)) {
+    if (normalized.split(/[\\/]/).includes("..")) throw new GuardError("Parent traversal is blocked");
+    normalized = join(homedir(), normalized.slice(2));
+  }
+  if (process.platform === "win32") {
+    normalized = normalized.replace(/^\/([a-z])(?:\/|$)/i, "$1:/");
+  }
+  const guarded = guardPath(cwd, normalized);
+  if (read) {
+    const nfd = guarded.normalize("NFD");
+    const curly = guarded.replace(/'/g, "’");
+    for (const variant of [nfd, curly, curly.normalize("NFD"), guarded.replace(/ (AM|PM)\./gi, "\u202f$1.")]) {
+      if (variant !== guarded) guardPath(cwd, variant);
+    }
+  }
+  return guarded;
+}
+
+function enforceToolCall(event: ToolCallEvent, cwd: string): void {
+  const { toolName } = event;
+  const input = event.input as Record<string, unknown>;
+  if (toolName === "powershell") throw new GuardError("A guarded POSIX shell is required");
+  if (toolName === "bash") {
+    if (process.platform === "win32") findPosixBash();
+    guardShell(input.command as string, cwd);
+  }
+  if (["read", "write", "edit", "find", "grep", "ls", "glob"].includes(toolName) && input.path !== undefined) {
+    input.path = guardedPiPath(cwd, input.path, toolName === "read");
+  }
+  // readMany checks each path itself so safe members of a mixed batch still run.
+  if (toolName === "editMany" && Array.isArray(input.items)) {
+    for (const item of input.items) guardPath(cwd, item?.path);
+  }
+}
+
+function jsonValue(value: unknown): Json | undefined {
+  if (value === undefined) return;
+  try {
+    const raw = JSON.stringify(value);
+    return raw === undefined ? undefined : JSON.parse(raw) as Json;
+  } catch { return; }
+}
+
+export function registerHooks(pi: ExtensionAPI): void {
+  pi.on("before_agent_start", (event, ctx) => {
+    if (process.env.PI_TURBO_CODE_EXEC !== "0" && pi.getActiveTools().includes("code_exec")) {
+      void prewarmWorker(ctx.cwd).catch(() => {});
+    }
+    if (process.env.PI_TURBO_PROMPT === "0") return;
+    const active = new Set(pi.getActiveTools());
+    const lines: string[] = [];
+    const search = ["glob", "grep"].filter((tool) => active.has(tool));
+    if (search.length) lines.push(`Use ${search.join(" and ")} to find files and matches in batches.`);
+    const fileTools = ["readMany", "editMany"].filter((tool) => active.has(tool));
+    if (fileTools.length) lines.push(`Group independent file operations with ${fileTools.join(" and ")}.`);
+    const scripts = ["code_exec", "codemode"].filter((tool) => active.has(tool));
+    if (scripts.length) lines.push(`Use ${scripts.join(" or ")} to chain dependent tool calls in one turn.`);
+    if (lines.length) event.systemPromptOptions.sections.pi_turbo_speed = lines.join("\n");
+  });
+
+  pi.on("tool_call", (event, ctx) => {
+    if (process.env.PI_TURBO_GUARD === "0") return;
+    try { enforceToolCall(event, ctx.cwd); } catch (error) {
+      return { block: true, reason: error instanceof GuardError ? error.message : "Workspace guard refused the operation" };
+    }
+  });
+
+  pi.on("tool_result", async (event, ctx) => {
+    const dlp = process.env.PI_TURBO_DLP !== "0";
+    let { content, details, structuredContent } = event;
+    if (event.isError && event.toolName === "edit" && typeof event.input.path === "string") {
+      try {
+        const original = await createBatchTools(ctx.cwd).read(event.input.path);
+        const edits = Array.isArray(event.input.edits) ? event.input.edits : [event.input];
+        const hint = edits.filter((entry) => typeof entry?.oldText === "string")
+          .map((entry) => editDiagnostic(original, entry.oldText)).find(Boolean);
+        if (hint) content = [...content, { type: "text", text: hint }];
+      } catch { /* the original edit error already describes the inaccessible file */ }
+    }
+    if (!dlp) return content !== event.content ? { content, structuredContent } : undefined;
+    let changed = content !== event.content;
+    const textBlocks: string[] = [];
+    const rawText = content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+    const rawStructuredBytes = Buffer.byteLength(JSON.stringify(structuredContent) ?? "");
+    content = content.map((item) => {
+      if (item.type !== "text") return item;
+      const text = runDlpRedaction(item.text);
+      textBlocks.push(text);
+      if (text !== item.text) changed = true;
+      return { ...item, text };
+    });
+    const rawDetails = jsonValue(details);
+    const cleanDetails = rawDetails === undefined ? undefined : redactJson(rawDetails);
+    if (JSON.stringify(cleanDetails) !== JSON.stringify(rawDetails)) {
+      changed = true;
+      details = cleanDetails;
+    }
+    if (structuredContent !== undefined) {
+      const cleaned = redactJson(jsonValue(structuredContent) ?? null);
+      if (JSON.stringify(cleaned) !== JSON.stringify(structuredContent)) {
+        changed = true;
+        structuredContent = cleaned;
+      }
+    }
+    const text = textBlocks.join("\n");
+    const largest = Math.max(Buffer.byteLength(text), Buffer.byteLength(rawText), rawStructuredBytes,
+      Buffer.byteLength(JSON.stringify(structuredContent) ?? ""), Buffer.byteLength(JSON.stringify(rawDetails) ?? ""),
+      Buffer.byteLength(JSON.stringify(cleanDetails) ?? ""));
+    if (largest > INLINE_BYTES) {
+      let spoolPath: string | undefined;
+      try {
+        spoolPath = spoolRedactedOutput(JSON.stringify({ text, details: cleanDetails, structuredContent }));
+      } catch { /* return a bounded redacted preview even when spooling fails */ }
+      const summary = { truncated: true, ...(spoolPath ? { spoolPath } : {}), preview: utf8Prefix(text, 1000) };
+      return {
+        content: [...content.filter((item) => item.type !== "text"), { type: "text", text: JSON.stringify(summary) }],
+        structuredContent: summary, details: summary,
+      };
+    }
+    return changed ? { content, details, structuredContent } : undefined;
+  });
+
+  pi.on("session_shutdown", () => { disposeWarmWorkers(); });
+}

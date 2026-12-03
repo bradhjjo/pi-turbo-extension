@@ -1,0 +1,104 @@
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export const INLINE_BYTES = 8192;
+export const SPOOL_BYTES = 1024 * 1024;
+const SPOOL_TTL = 60 * 60 * 1000;
+const rules: [string, RegExp][] = [
+  ["PEM_PRIVATE_KEY", /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g],
+  ["BEARER", /\bBearer[ \t]+[A-Za-z0-9._~+/=-]+/gi],
+  ["JWT", /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g],
+  ["GOOGLE_API_KEY", /\bAIza[\w-]{35}(?![\w-])/g],
+  ["AWS_ACCESS_KEY", /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g],
+  ["GITHUB_TOKEN", /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g],
+  ["OPENAI_TOKEN", /\bsk-(?:(?:proj|svcacct|admin)-)?[A-Za-z0-9_-]{20,}/g],
+];
+
+export function runDlpRedaction(text: string): string {
+  return rules.reduce((value, [name, pattern]) => value.replace(pattern, (secret) => {
+    const hash = createHash("sha256").update(secret).digest("hex").slice(0, 8);
+    return `[REDACTED:${name}:${hash}]`;
+  }), text);
+}
+
+export function utf8Prefix(text: string, bytes: number): string {
+  const buffer = Buffer.from(text);
+  if (buffer.length <= bytes) return text;
+  while (bytes > 0 && (buffer[bytes] & 0xc0) === 0x80) bytes--;
+  return buffer.subarray(0, bytes).toString();
+}
+
+export function spoolRedactedOutput(text: string): string {
+  const redacted = runDlpRedaction(text);
+  const directory = join(tmpdir(), "pi-turbo-spool");
+  try { mkdirSync(directory, { mode: 0o700 }); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const info = lstatSync(directory);
+  if (!info.isDirectory() || process.getuid && (info.uid !== process.getuid() || (info.mode & 0o077) !== 0)) {
+    throw new Error("Unsafe spool directory");
+  }
+  const now = Date.now();
+  try {
+    for (const name of readdirSync(directory)) {
+      if (!/^out-\d+-[a-f0-9]+\.log$/.test(name)) continue;
+      const path = join(directory, name);
+      try {
+        const entry = lstatSync(path);
+        if (entry.isFile() && now - entry.mtimeMs >= SPOOL_TTL) unlinkSync(path);
+      } catch { /* another process may have cleaned the file */ }
+    }
+  } catch { /* expiry is best-effort */ }
+  const path = join(directory, `out-${now}-${randomBytes(12).toString("hex")}.log`);
+  const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+  try {
+    writeFileSync(fd, utf8Prefix(redacted, SPOOL_BYTES));
+  } finally {
+    closeSync(fd);
+  }
+  return path;
+}
+
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+export interface CodeExecOutput {
+  stdout: string;
+  stderr: string;
+  result?: Json;
+  error?: string;
+  worker?: "warm" | "cold";
+}
+
+export function redactJson(value: Json): Json {
+  if (typeof value === "string") return runDlpRedaction(value);
+  if (Array.isArray(value)) return value.map(redactJson);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [runDlpRedaction(key), redactJson(item)]));
+  }
+  return value;
+}
+
+export function formatCodeExecOutput(output: CodeExecOutput): string {
+  const redacted = {
+    stdout: runDlpRedaction(output.stdout),
+    stderr: runDlpRedaction(output.stderr),
+    result: redactJson(output.result ?? null),
+    error: output.error && runDlpRedaction(output.error),
+    worker: output.worker,
+  };
+  const full = JSON.stringify(redacted);
+  if (Buffer.byteLength(full) <= INLINE_BYTES && Buffer.byteLength(JSON.stringify(output)) <= INLINE_BYTES) return full;
+  let spoolPath: string | undefined;
+  try { spoolPath = spoolRedactedOutput(full); } catch { /* a redacted preview is still safe */ }
+  for (const bytes of [2000, 1000, 500, 125, 0]) {
+    const preview = JSON.stringify({
+      truncated: true, spoolPath, worker: redacted.worker,
+      stdout: utf8Prefix(redacted.stdout, bytes), stderr: utf8Prefix(redacted.stderr, bytes),
+      resultPreview: utf8Prefix(JSON.stringify(redacted.result), bytes),
+      error: redacted.error && utf8Prefix(redacted.error, bytes),
+    });
+    if (Buffer.byteLength(preview) <= INLINE_BYTES) return preview;
+  }
+  return '{"truncated":true}';
+}

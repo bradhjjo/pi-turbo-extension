@@ -1,0 +1,204 @@
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+
+export class GuardError extends Error {}
+
+const sensitive = /^(?:\.env.*|\.ssh|\.aws|\.kube|\.docker|credentials|\.npmrc|\.pypirc|\.netrc)$|\.tfstate|secret|\.(?:pem|key)$/i;
+
+function parts(path: string): string[] {
+  return path.split(/[\\/]+/).filter(Boolean);
+}
+
+function checkParts(path: string): void {
+  if (parts(path).some((part) => part === "..")) throw new GuardError("Parent traversal is blocked");
+  if (parts(path).some((part) => sensitive.test(part))) throw new GuardError("Sensitive path is blocked");
+  if (path.includes(":") || path.includes("\0")) throw new GuardError("Invalid path or alternate data stream");
+  if (process.platform === "win32" && parts(path).some((part) =>
+    /[ .]$/.test(part) && part !== "." || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
+    throw new GuardError("Windows device names and ambiguous paths are blocked");
+  }
+}
+
+function relativeInside(root: string, path: string): string {
+  const rel = relative(root, path);
+  if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
+    throw new GuardError("Path leaves the workspace");
+  }
+  return rel;
+}
+
+export function guardPath(workspaceRoot: string, input: string): string {
+  if (typeof input !== "string" || !input) throw new GuardError("A workspace path is required");
+  const windows = process.platform === "win32";
+  if (!windows && (/^[A-Za-z]:/.test(input) || input.startsWith("\\"))) {
+    throw new GuardError("Path leaves the workspace");
+  }
+  checkParts(windows ? input.replace(/^[A-Za-z]:[\\/]/, "") : input);
+  const root = resolve(workspaceRoot);
+  const canonicalRoot = realpathSync(root);
+  const target = isAbsolute(input) ? resolve(input) : resolve(root, input);
+  let rel: string;
+  try {
+    rel = relativeInside(root, target);
+  } catch (error) {
+    if (root === canonicalRoot) throw error;
+    rel = relativeInside(canonicalRoot, target);
+  }
+  let current = canonicalRoot;
+  for (const part of rel.split(sep).filter(Boolean)) {
+    current = join(current, part);
+    try {
+      lstatSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    try {
+      current = realpathSync(current);
+    } catch {
+      throw new GuardError("Unresolvable symbolic link");
+    }
+    checkParts(relativeInside(canonicalRoot, current));
+  }
+  return current;
+}
+
+type Token = { value: string; operator?: boolean; quoted?: boolean };
+
+function shellTokens(command: string): Token[] {
+  const tokens: Token[] = [];
+  let word = "";
+  let quote = "";
+  let active = false;
+  let quoted = false;
+  const flush = () => {
+    if (active) tokens.push({ value: word, quoted });
+    word = "";
+    active = false;
+    quoted = false;
+  };
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index];
+    if (char === "\0" || !quote && (char === "\n" || char === "\r")) throw new GuardError("Multiline shell commands are blocked");
+    if (char === quote) {
+      quote = "";
+      continue;
+    }
+    if (char === "'" && !quote || char === '"' && !quote) {
+      quote = char;
+      active = true;
+      quoted = true;
+      continue;
+    }
+    if (char === "\\" && quote !== "'") {
+      const next = command[++index];
+      if (!next || /[\x00\r\n]/.test(next)) throw new GuardError("Invalid shell escape");
+      word += quote === '"' && !'\\"$`'.includes(next) ? "\\" + next : next;
+      active = true;
+      quoted = true;
+      continue;
+    }
+    if (quote !== "'" && (char === "$" || char === "`")) throw new GuardError("Shell expansion is blocked");
+    if (quote) {
+      word += char;
+    } else if (char === " " || char === "\t") {
+      flush();
+    } else {
+      const remaining = command.slice(index);
+      const operator = /^(?:&&|\|\||&>>?|>>|>&[12](?!\d)|[|;&<>])/.exec(remaining)?.[0];
+      if (operator) {
+        if (/^>&/.test(operator) && /^[12]$/.test(word) && !quoted) word = "";
+        if (!word && active && !quoted) active = false;
+        flush();
+        tokens.push({ value: operator, operator: true });
+        index += operator.length - 1;
+      } else {
+        if (/[*?\[\]{}()~#!]/.test(char)) throw new GuardError("Shell expansion or control syntax is blocked");
+        active = true;
+        word += char;
+      }
+    }
+  }
+  if (quote) throw new GuardError("Unclosed shell quote");
+  flush();
+  return tokens;
+}
+
+const shellCommands = new Map<string, RegExp>([
+  ["echo", /^-[neE]+$/], ["printf", /^--$/], ["true", /^--$/], ["false", /^--$/],
+  ["pwd", /^-[LP]+$/], ["cat", /^-[AbEnstTv]+$/], ["ls", /^-[1aAdFhilmnqrstSU]+$/],
+  ["head", /^-(?:\d+|[nc])$/], ["tail", /^-(?:\d+|[nc])$/],
+  ["wc", /^-[clLmw]+$/], ["sort", /^-[bdfginrRu]+$/], ["uniq", /^-[cdu]+$/],
+  ["cut", /^-[bcdfnsz]$/], ["tr", /^-[cdst]+$/], ["grep", /^-[EFGcinovwx]+$/],
+]);
+
+export function guardShell(command: string, workspaceRoot = "."): void {
+  if (typeof command !== "string" || !command.trim()) throw new GuardError("A shell command is required");
+  const tokens = shellTokens(command);
+  let executable = "";
+  let operand = 0;
+  let optionValue = false;
+  let options = true;
+  let redirect = false;
+  for (const token of tokens) {
+    const { value, operator } = token;
+    if (operator) {
+      if (!executable || redirect || optionValue || value === "&") throw new GuardError("Unsafe shell control operator");
+      if (/^(?:&&|\|\||\||;)$/.test(value)) {
+        executable = "";
+        operand = 0;
+        options = true;
+      } else if (!value.startsWith(">&")) {
+        redirect = true;
+      }
+      continue;
+    }
+    if (redirect) {
+      guardPath(workspaceRoot, value);
+      redirect = false;
+      continue;
+    }
+    if (!executable) {
+      if (!shellCommands.has(value)) throw new GuardError("Shell command is blocked");
+      executable = value;
+      continue;
+    }
+    if (optionValue) {
+      if (/^(?:head|tail)$/.test(executable) && !/^\d+$/.test(value)) throw new GuardError("Unsafe shell option value");
+      optionValue = false;
+      continue;
+    }
+    if (options && value === "--") {
+      options = false;
+    } else if (options && value.startsWith("-") && value !== "-") {
+      if (!shellCommands.get(executable)?.test(value)) throw new GuardError("Shell option is blocked");
+      optionValue = /^(?:head|tail)$/.test(executable) && /^-[nc]$/.test(value)
+        || executable === "cut" && /^-[bcdf]$/.test(value);
+    } else {
+      const data = /^(?:echo|printf|tr|true|false|pwd)$/.test(executable)
+        || executable === "grep" && operand === 0;
+      if (executable === "printf" && operand === 0 && /%[^%]*n/.test(value)) {
+        throw new GuardError("Shell variable assignment is blocked");
+      }
+      if (!data && value !== "-") guardPath(workspaceRoot, value);
+      operand++;
+    }
+  }
+  if (!executable || redirect || optionValue) throw new GuardError("Incomplete shell command");
+}
+
+export function findPosixBash(): string {
+  const directories = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":");
+  const windows = process.platform === "win32";
+  const candidates = windows
+    ? [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean)
+      .map((base) => join(base!, "Git", "bin", "bash.exe"))
+      .concat(directories.filter(isAbsolute).map((dir) => join(dir, "bash.exe")))
+      .filter((path) => !/[\\/]windows[\\/]system32[\\/]/i.test(path))
+    : ["/bin/bash", "/usr/bin/bash", ...directories.filter(isAbsolute).map((dir) => join(dir, "bash"))];
+  const bash = candidates.find((path) => {
+    try { return lstatSync(realpathSync(path)).isFile(); } catch { return false; }
+  });
+  if (!bash) throw new GuardError("POSIX bash is unavailable");
+  return bash;
+}
