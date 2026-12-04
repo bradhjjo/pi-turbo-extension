@@ -177,7 +177,7 @@ it("enforces byte and capability limits, and guards workspace paths", async () =
   expect(await runCodeExec(root, "return (await glob('**/*', { internalMaxOverride: 900 })).length;"))
     .toMatchObject({ result: 0 });
   expect(await runCodeExec(root, "return await read('.env');")).toMatchObject({ error: expect.stringContaining("Sensitive") });
-  expect(await runCodeExec(root, "return (await Promise.allSettled(Array.from({ length: 51 }, () => glob('*')))).filter(x => x.status === 'rejected').length;"))
+  expect(await runCodeExec(root, "return (await Promise.allSettled(Array.from({ length: 501 }, () => glob('*')))).filter(x => x.status === 'rejected').length;"))
     .toMatchObject({ result: 1 });
 });
 
@@ -253,4 +253,34 @@ it("measures warm and cold end-to-end latency and keeps warm execution below 100
 it("handles string-embedded import/export keywords without breaking", async () => {
   const res = await runCodeExec(root, "const a = 'export const x = 1;'; const b = 'import y from z'; return a.length + b.length;");
   expect(res).toMatchObject({ result: 34 });
+});
+
+it("readMany accepts a glob pattern string directly inside code_exec", async () => {
+  await writeFile(join(root, "g1.txt"), "one");
+  await writeFile(join(root, "g2.txt"), "two");
+  const out = await runCodeExec(root, 'const { files } = await readMany("g*.txt"); return files.map((f) => f.content);');
+  expect(out.result).toEqual(["one", "two"]);
+});
+
+it("readMany supports host-side JSON parsing with { json: true }", async () => {
+  await writeFile(join(root, "j1.json"), JSON.stringify({ ok: true, n: 7 }));
+  await writeFile(join(root, "j2.json"), "{bad json");
+  const out = await runCodeExec(root, 'const { files } = await readMany("j*.json", { json: true }); return files.map((f) => f.data ? f.data.n : "ERR");');
+  expect(out.result).toEqual([7, "ERR"]);
+});
+
+it("grep supports host-side frequency aggregation with { stats: true }", async () => {
+  await writeFile(join(root, "d1.txt"), "token=AAA\n");
+  await writeFile(join(root, "d2.txt"), "token=AAA\ntoken=BBB\n");
+  const out = await runCodeExec(root, 'return await grep("token=([A-Z]+)", { stats: true });');
+  expect(out.result).toEqual({ counts: { AAA: 2, BBB: 1 }, fileCounts: { AAA: 2, BBB: 1 }, filesByToken: { AAA: ["d1.txt", "d2.txt"], BBB: ["d2.txt"] }, totalMatches: 3, matchedFiles: 2 });
+});
+
+it("editMany supports callback overload inside code_exec", async () => {
+  await writeFile(join(root, "cb1.txt"), "api=v1\n");
+  await writeFile(join(root, "cb2.txt"), "api=v1\n");
+  const out = await runCodeExec(root, 'return await editMany("cb*.txt", (c) => c.replace("v1", "v2"));');
+  expect(out.result).toEqual({ edited: ["cb1.txt", "cb2.txt"] });
+  const check = await runCodeExec(root, 'return await read("cb1.txt");');
+  expect(check.result).toBe("api=v2\n");
 });

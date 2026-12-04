@@ -38,29 +38,50 @@ async function listMap<T, R>(items: T[], concurrency: number, map: (item: T) => 
 
 type SearchFile = { path: string; target?: string };
 
-async function* sortedFiles(root: string, directory: string, explicit: Set<string>): AsyncGenerator<SearchFile> {
-  const entries = await readdir(directory, { withFileTypes: true });
-  // Sort a subtree by its full path prefix: a.txt comes before a/child.txt.
-  const key = (entry: (typeof entries)[number]) => entry.isDirectory() ? `${entry.name}/` : entry.name;
-  entries.sort((a, b) => order(key(a), key(b)));
-  for (const entry of entries) {
-    if (alwaysExcluded.has(entry.name) || excluded.has(entry.name) && !explicit.has(entry.name)) continue;
-    try { assertSafeSegment(entry.name); } catch { continue; }
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) yield* sortedFiles(root, path, explicit);
-    else if (entry.isFile()) yield { path };
-    else if (entry.isSymbolicLink()) {
+async function* sortedFiles(root: string, directory: string, explicit: Set<string>, prefetch = false): AsyncGenerator<SearchFile> {
+  const cache = new Map();
+  const stack = [{ dir: directory, entries: null as any, idx: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (!frame.entries) {
+      const pending = cache.get(frame.dir);
+      if (pending) cache.delete(frame.dir);
+      const raw = await (pending ?? readdir(frame.dir, { withFileTypes: true }));
+      const key = (e: (typeof raw)[number]) => e.isDirectory() ? e.name + "/" : e.name;
+      raw.sort((a: (typeof raw)[number], b: (typeof raw)[number]) => order(key(a), key(b)));
+      const safe = raw.filter((e: (typeof raw)[number]) => {
+        if (alwaysExcluded.has(e.name) || excluded.has(e.name) && !explicit.has(e.name)) return false;
+        try { assertSafeSegment(e.name); return true; } catch { return false; }
+      });
+      let prefetched = 0;
+      for (const e of safe) {
+        if (prefetch && e.isDirectory() && prefetched < 8) {
+          const childPath = join(frame.dir, e.name);
+          const p = readdir(childPath, { withFileTypes: true });
+          p.catch(() => {});
+          cache.set(childPath, p);
+          prefetched++;
+        }
+      }
+      frame.entries = safe;
+    }
+    if (frame.idx >= frame.entries!.length) { stack.pop(); continue; }
+    const entry = frame.entries![frame.idx++];
+    const full = join(frame.dir, entry.name);
+    if (entry.isDirectory()) {
+      stack.push({ dir: full, entries: null as any, idx: 0 });
+    } else if (entry.isFile()) {
+      yield { path: full };
+    } else if (entry.isSymbolicLink()) {
       let target: string;
       try {
-        target = guardPath(root, path);
+        target = guardPath(root, full);
         if (!(await stat(target)).isFile()) continue;
       } catch { continue; }
-      // Order and report by link path; use only the validated target for reads.
-      yield { path, target };
+      yield { path: full, target };
     }
   }
 }
-
 type GrepMatch = { file: string; line: number; text: string };
 type GrepInput = { file: string; text: string };
 
@@ -309,7 +330,7 @@ export function createBatchTools(workspaceRoot: string) {
       if (info.isFile()) return matcher.match(display(base, start)) ? [display(root, start)] : [];
       if (!info.isDirectory()) return [];
       const found: string[] = [];
-      for await (const { path: file } of sortedFiles(root, start, explicit)) {
+      for await (const { path: file } of sortedFiles(root, start, explicit, limit > 16)) {
         const relBase = display(base, file);
         if (matcher.match(relBase)) {
           found.push(display(root, file));
@@ -323,7 +344,7 @@ export function createBatchTools(workspaceRoot: string) {
     }
   }
 
-  async function grep(pattern: string, opts: GrepOptions = {}) {
+  async function grep(pattern: string, opts: GrepOptions = {}, internalMax = 200) {
     if (typeof pattern !== "string" || pattern.length > 200) throw new Error("Regex pattern exceeds 200 characters");
     const regex = new RegExp(pattern, opts.flags?.replace(/[gy]/g, ""));
     const limit = limitOf(opts.limit, 200);
@@ -333,7 +354,7 @@ export function createBatchTools(workspaceRoot: string) {
     // Multiline anchors may retry mid-input. Unicode sets can match strings.
     const inline = !regex.multiline && !regex.flags.includes("v") && isSafeLinearRegex(pattern);
     const worker = inline ? undefined : createGrepWorker(regex.source, regex.flags);
-    const literal = !/[\\^$.*+?()[\]{}|]/.test(pattern) ? pattern : undefined;
+    const literal = !/[\\^$.*+?()[\]{}|\r\n]/.test(pattern) ? pattern : undefined;
     const search = async (batch: SearchFile[]) => {
       const files = await listMap(batch, 16, async ({ path, target }) => {
         try { return [{ file: display(root, path), text: await readText(target ?? path) }]; }
@@ -350,13 +371,13 @@ export function createBatchTools(workspaceRoot: string) {
         const batch: SearchFile[] = [];
         // Start small for low limits, but ramp up on sparse searches.
         let batchSize = Math.min(32, limit);
-        for await (const file of sortedFiles(root, start, new Set(display(root, start).split("/")))) {
+        for await (const file of sortedFiles(root, start, new Set(display(root, start).split("/")), limit > 16)) {
           batch.push(file);
           if (batch.length < batchSize) continue;
           await search(batch);
           batch.length = 0;
           if (matches.length >= limit) break;
-          batchSize = Math.min(32, batchSize * 2);
+          batchSize = Math.min(128, batchSize * 2);
         }
         if (batch.length) await search(batch);
       } else {
@@ -374,7 +395,7 @@ export function createBatchTools(workspaceRoot: string) {
 
   async function readMany(paths: string[], opts: ReadOptions = {}) {
     if (!Array.isArray(paths) || paths.length > 200) throw new Error("readMany accepts at most 200 paths");
-    const results = await listMap(paths, 16, async (path) => {
+    const results = await listMap(paths, 64, async (path) => {
       try {
         const full = guardPath(root, path);
         return { file: { path: display(root, full), content: readSlice(await readText(full), opts) } };
@@ -423,12 +444,21 @@ export function createBatchTools(workspaceRoot: string) {
       unique.add(key);
       return { file, oldText, newText };
     });
-    const computed = await listMap(validated, 16, async ({ file, oldText, newText }) => {
+    const computed = await listMap(validated, 32, async ({ file, oldText, newText }) => {
       const [original, info] = await Promise.all([readText(file), stat(file)]);
-      const diagnostic = editDiagnostic(original, oldText);
+      let effectiveOld = oldText;
+      let effectiveNew = newText;
+      if (original.indexOf(effectiveOld) === -1 && original.includes("\r\n") && !oldText.includes("\r\n") && oldText.includes("\n")) {
+        const crlfOld = oldText.replaceAll("\n", "\r\n");
+        if (original.indexOf(crlfOld) !== -1) {
+          effectiveOld = crlfOld;
+          effectiveNew = newText.includes("\r\n") ? newText : newText.replaceAll("\n", "\r\n");
+        }
+      }
+      const diagnostic = editDiagnostic(original, effectiveOld);
       if (diagnostic) throw new Error(diagnostic);
-      const at = original.indexOf(oldText);
-      const next = original.slice(0, at) + newText + original.slice(at + oldText.length);
+      const at = original.indexOf(effectiveOld);
+      const next = original.slice(0, at) + effectiveNew + original.slice(at + effectiveOld.length);
       return { file, original, next, mode: info.mode & 0o777, mtimeMs: info.mtimeMs, size: info.size };
     });
     plans.push(...computed);
@@ -492,7 +522,7 @@ const text = (value: unknown) => [{ type: "text" as const, text: JSON.stringify(
 
 export function registerBatchTools(pi: ExtensionAPI): void {
   pi.registerTool({
-    name: "glob", label: "Glob", description: "Find workspace files matching a glob pattern.",
+    name: "glob", label: "Glob", description: "Find workspace files matching a glob pattern. If you will read, cross-reference, or aggregate matched files, skip top-level glob and run ONE code_exec with await readMany(\"**/*\") directly.",
     parameters: Type.Object({ pattern: Type.String(), ...pathOpts }),
     outputSchema: Type.Array(Type.String()),
     async execute(_id, { pattern, ...options }, _signal, _update, ctx) {
@@ -501,7 +531,7 @@ export function registerBatchTools(pi: ExtensionAPI): void {
     },
   });
   pi.registerTool({
-    name: "grep", label: "Grep", description: "Search workspace text files and return path and line matches.",
+    name: "grep", label: "Grep", description: "Search workspace text files for a single pattern (for counts/nested/multi-step use code_exec grep(re,{stats:true})).",
     parameters: Type.Object({ pattern: Type.String({ maxLength: 200 }), ...pathOpts, flags: Type.Optional(Type.String()) }),
     outputSchema: Type.Array(Type.Object({ file: Type.String(), line: Type.Integer(), text: Type.String() })),
     async execute(_id, { pattern, ...options }, _signal, _update, ctx) {
@@ -510,8 +540,8 @@ export function registerBatchTools(pi: ExtensionAPI): void {
     },
   });
   pi.registerTool({
-    name: "readMany", label: "Read many", description: "Read small batches of workspace text files for inspection only (outputs >8KB truncate to 1KB). If you will filter, aggregate, or edit based on contents, use ONE code_exec call with await readMany() instead.",
-    parameters: Type.Object({ paths: Type.Array(Type.String(), { maxItems: 200 }), ...readOpts }),
+    name: "readMany", label: "Read many", description: "Read <=8 workspace files (>8KB truncates to 1KB; for filter/agg/edit use code_exec).",
+    parameters: Type.Object({ paths: Type.Array(Type.String(), { maxItems: 8 }), ...readOpts }),
     outputSchema: Type.Object({
       files: Type.Array(Type.Object({ path: Type.String(), content: Type.String() })),
       refusedCalls: Type.Array(Type.Object({ tool: Type.String(), reason: Type.String() })),
@@ -522,8 +552,8 @@ export function registerBatchTools(pi: ExtensionAPI): void {
     },
   });
   pi.registerTool({
-    name: "editMany", label: "Edit many", description: "Replace one unique text match per file across up to 50 files.",
-    parameters: Type.Object({ items: Type.Array(editItem, { maxItems: 50 }) }),
+    name: "editMany", label: "Edit many", description: "Apply <=8 atomic single-match edits (for inspect+edit or >8 files use code_exec).",
+    parameters: Type.Object({ items: Type.Array(editItem, { maxItems: 8 }) }),
     outputSchema: Type.Object({ edited: Type.Array(Type.String()) }),
     async execute(_id, { items }, signal, _update, ctx) {
       const result = await createBatchTools(ctx.cwd).editMany(items, signal);

@@ -62,17 +62,18 @@ export function registerHooks(pi: ExtensionAPI): void {
     if (process.env.PI_TURBO_PROMPT === "0") return;
     const active = new Set(pi.getActiveTools());
     const lines: string[] = [];
+    const hasExec = active.has("code_exec");
     const search = [
-      active.has("grep") ? "Use grep for a single pattern search." : "",
-      active.has("glob") ? "Use glob to find files by name." : "",
+      active.has("grep") ? (hasExec ? "Use grep for a single pattern search (for match counts/freq, use code_exec grep(re, { stats: true }))." : "Use grep for a single pattern search.") : "",
+      active.has("glob") ? (hasExec ? "Use glob ONLY when listing filenames is the final answer (never before read/agg/edit)." : "Use glob to find files by name.") : "",
     ].filter(Boolean).join(" ");
     if (search) lines.push(search);
-    if (active.has("readMany")) lines.push("Use readMany to read multiple files (returns object with { files, refusedCalls }; top-level outputs >8KB truncate to 1KB).");
-    if (active.has("editMany")) lines.push("Use editMany to edit multiple files when exact edits are already known upfront.");
-    if (active.has("code_exec")) {
-      lines.push("SINGLE-TURN RULE: Use ONE code_exec to chain two or more dependent steps or aggregate across >4 files (NEVER split inspect+filter+edit into readMany then editMany; inside code_exec, const { files } = await readMany(paths) gets full untruncated text up to 200 paths).");
+    if (active.has("readMany")) lines.push("Use readMany to read multiple files (returns object with { files, refusedCalls }).");
+    if (active.has("editMany")) lines.push(hasExec ? "Use editMany to edit multiple files only when <=8 exact edits are known; for >8, multiline, or conditional edits+verify, finish in ONE code_exec via editMany(glob, (c,p)=>next) with NO follow-up verify turn." : "Use editMany to edit multiple files.");
+    if (hasExec) {
+      lines.push("Never call recon/verify bash(ls/find/grep/cat) or pre-glob/read; use ONE code_exec to chain two or more dependent steps or aggregate (const { files } = await readMany(pathsOrGlob)).");
     } else if (active.has("codemode")) {
-      lines.push("Use codemode to chain two or more dependent steps or aggregate across files.");
+      lines.push("Use codemode to chain two or more dependent steps or aggregate.");
     }
     if (lines.length) event.systemPromptOptions.sections.pi_turbo_speed = lines.join("\n");
   });

@@ -15,7 +15,7 @@ import { createBatchTools, type EditItem } from "./batch-tools.js";
 import { formatCodeExecOutput, type CodeExecOutput, type Json } from "./dlp-spool.js";
 import { findPosixBash, guardPath, guardShell } from "./guards.js";
 
-export const MAX_CAPABILITY_CALLS = 50;
+export const MAX_CAPABILITY_CALLS = 500;
 export const MAX_CODE_BYTES = 32768;
 export const DEFAULT_TIMEOUT_SEC = 60;
 export const MAX_TIMEOUT_SEC = 120;
@@ -39,6 +39,21 @@ const sandboxSetup = String.raw`
   const statics = Object.fromEntries(names.filter(name => name !== "$").map(name =>
     [name, (...args) => call(name, args)]
   ));
+  const rawEditMany = statics.editMany;
+  if (rawEditMany) {
+    statics.editMany = async (itemsOrGlob, fn) => {
+      if (typeof fn === "function") {
+        const { files } = await statics.readMany(itemsOrGlob);
+        const edits = [];
+        for (const f of files) {
+          const next = await fn(f.content, f.path);
+          if (typeof next === "string" && next !== f.content) edits.push({ path: f.path, oldText: f.content, newText: next });
+        }
+        return edits.length ? rawEditMany(edits) : { edited: [] };
+      }
+      return rawEditMany(itemsOrGlob);
+    };
+  }
   const quoteShellArg = (value) => "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
   const shellArg = (value) => Array.isArray(value) ? value.map(quoteShellArg).join(" ") : quoteShellArg(value);
 
@@ -458,12 +473,73 @@ function capabilities(root: string, signal: AbortSignal) {
   const tools = createBatchTools(root);
   return {
     read: tools.read,
-    readMany: tools.readMany,
+    readMany: async (paths: string | string[], opts?: any) => {
+      const list = typeof paths === "string" ? await tools.glob(paths, opts, 2000) : paths;
+      if (!Array.isArray(list)) return tools.readMany(list as unknown as string[], opts);
+      let result: { files: { path: string; content: string }[]; refusedCalls: { tool: string; reason: string }[] };
+      if (list.length <= 200) {
+        result = await tools.readMany(list, opts);
+      } else {
+        const files: { path: string; content: string }[] = [];
+        const refusedCalls: { tool: string; reason: string }[] = [];
+        for (let i = 0; i < list.length; i += 200) {
+          const chunk = await tools.readMany(list.slice(i, i + 200), opts);
+          files.push(...chunk.files);
+          refusedCalls.push(...chunk.refusedCalls);
+        }
+        result = { files, refusedCalls };
+      }
+      if (opts?.json === true) {
+        const files = result.files.map(({ path, content }) => {
+          try { return { path, data: JSON.parse(content) }; }
+          catch (e) { return { path, error: e instanceof Error ? e.message : String(e) }; }
+        });
+        return { files, refusedCalls: result.refusedCalls };
+      }
+      return result;
+    },
     write: (path: string, content: string) => tools.write(path, content, signal),
     edit: (path: string, oldText: string, newText: string) => tools.edit(path, oldText, newText, signal),
     editMany: (items: EditItem[]) => tools.editMany(items, signal),
-    glob: (pattern: string, opts?: Parameters<typeof tools.glob>[1]) => tools.glob(pattern, opts),
-    grep: tools.grep,
+    glob: (pattern: string, opts?: any) => tools.glob(pattern, opts, 2000),
+    grep: async (pattern: string, opts?: any) => {
+      if (opts?.stats === true) {
+        const flags = (typeof opts.flags === 'string' ? opts.flags.replace(/[gy]/g, '') : '') + 'g';
+        const re = new RegExp(pattern, flags);
+        const targetPath = typeof opts.path === 'string' ? opts.path.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+        const globPat = targetPath ? `${targetPath}/**/*` : '**/*';
+        const paths = await tools.glob(globPat, {}, 2000);
+        const counts: Record<string, number> = Object.create(null);
+        const tokenFiles: Record<string, Set<string>> = Object.create(null);
+        const fileSet = new Set<string>();
+        let totalMatches = 0;
+        for (let i = 0; i < paths.length; i += 200) {
+          const { files } = await tools.readMany(paths.slice(i, i + 200));
+          for (const f of files) {
+            re.lastIndex = 0;
+            let hit: RegExpExecArray | null;
+            let matched = false;
+            while ((hit = re.exec(f.content)) !== null) {
+              matched = true;
+              const tok = hit.at(1) ?? hit.at(0) ?? '';
+              counts[tok] = (counts[tok] ?? 0) + 1;
+              (tokenFiles[tok] ??= new Set()).add(f.path);
+              totalMatches++;
+              if ((hit.at(0) ?? '').length === 0) re.lastIndex++;
+            }
+            if (matched) fileSet.add(f.path);
+          }
+        }
+        const fileCounts: Record<string, number> = {};
+        const filesByToken: Record<string, string[]> = {};
+        for (const [k, set] of Object.entries(tokenFiles)) {
+          fileCounts[k] = set.size;
+          filesByToken[k] = [...set].sort();
+        }
+        return { counts: { ...counts }, fileCounts, filesByToken, totalMatches, matchedFiles: fileSet.size };
+      }
+      return tools.grep(pattern, opts, 2000);
+    },
     bash: async (command: string, opts?: { timeoutSec?: number }) => {
       const timeoutSec = opts?.timeoutSec;
       if (timeoutSec !== undefined && (!Number.isFinite(timeoutSec) || timeoutSec < 0.001 || timeoutSec > MAX_TIMEOUT_SEC)) {
@@ -499,8 +575,6 @@ export async function runCodeExec(workspaceRoot: string, code: string, options: 
     clearTimeout(warm.expiry);
   }
   const worker = warm ?? createWorker();
-  // Replenish next standby asynchronously so consecutive code_exec calls stay warm.
-  setImmediate(() => void prewarmWorker(root).catch(() => {}));
   const mode = warm ? "warm" : "cold";
   setReferenced(worker, true);
   const controller = new AbortController();
@@ -577,16 +651,15 @@ export function registerCodeExec(pi: ExtensionAPI): void {
         "use only the 9 provided capabilities and workspace-relative ESM imports.",
       "Await these capabilities:",
       "read(path, opts?) -> string",
-      "readMany(paths, opts?) -> { files: { path, content }[], refusedCalls: { tool, reason }[] }",
+      "readMany(paths, opts?) -> { files: { path, content }[], refusedCalls: { tool, reason }[] } (also accepts glob string or { json: true } -> { path, data })",
       "write(path, content) -> { path, bytes }",
       "edit(path, oldText, newText) -> { edited: string[] }",
-      "editMany(items: { path, oldText, newText }[]) -> { edited: string[] }",
+      "editMany(items: { path, oldText, newText }[]) -> { edited: string[] } (or editMany(glob, (c, p) => next))",
       "glob(pattern, opts?) -> string[]",
-      "grep(pattern, opts?) -> { file, line, text }[]",
+      "grep(pattern, opts?) -> { file, line, text }[] (or { stats: true } -> { counts, fileCounts, filesByToken, totalMatches, matchedFiles })",
       "bash(cmd, opts?) -> { stdout, stderr, exitCode }. Supports opts.timeoutSec and throws on failure.",
       "$`cmd ${arg}` returns a shell call with .text(), .json(), and .nothrow().",
-      "Array interpolations expand to individually quoted arguments. Chain .nothrow().text() or .nothrow().json() to use stdout on nonzero exit.",
-      "For batch reads, use const { files } = await readMany(paths).",
+      "Write concise comment-free JS without pre-glob/ls; JSON: readMany(\"**/*.json\", { json: true }); cross-ref: readMany(\"**/*\") + Set diff; cond edit: editMany(\"**/*\", (c, p) => cond ? next : null). For batch reads, use const { files } = await readMany(paths).",
     ].join("\n"),
     parameters: Type.Object({
       code: Type.String({ maxLength: MAX_CODE_BYTES }),

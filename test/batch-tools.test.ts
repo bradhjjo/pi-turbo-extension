@@ -253,3 +253,15 @@ it("terminates a pathological regex without blocking the parent", async () => {
   await expect(tools.grep("(a+)+$")).rejects.toThrow("Regex search timed out");
   expect(workerStarted).toHaveBeenCalledOnce();
 });
+
+it("does not match across line boundaries for newline literal patterns", async () => {
+await writeFile(join(root, "multi.txt"), "alpha\nbeta\n");
+  const tools = createBatchTools(root);
+expect(await tools.grep("alpha\nbeta")).toEqual([]);
+});
+
+it("normalizes LF oldText against CRLF files in editMany", async () => {
+  await writeFile(join(root, "crlf.txt"), "line1\r\nline2\r\nline3\r\n");
+  await tools.editMany([{ path: "crlf.txt", oldText: "line1\nline2", newText: "line1\nLINE2" }]);
+  expect(await tools.read("crlf.txt")).toBe("line1\r\nLINE2\r\nline3\r\n");
+});
