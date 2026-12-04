@@ -3,20 +3,25 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export class GuardError extends Error {}
 
-const sensitive = /^(?:\.env.*|\.ssh|\.aws|\.kube|\.docker|credentials|\.npmrc|\.pypirc|\.netrc)$|\.tfstate|secret|\.(?:pem|key)$/i;
+const sensitive = /^(?:\.git|\.env.*|\.ssh|\.aws|\.kube|\.docker|credentials|\.npmrc|\.pypirc|\.netrc)$|\.tfstate|secret|\.(?:pem|key)$/i;
 
 function parts(path: string): string[] {
   return path.split(/[\\/]+/).filter(Boolean);
 }
 
-function checkParts(path: string): void {
-  if (parts(path).some((part) => part === "..")) throw new GuardError("Parent traversal is blocked");
-  if (parts(path).some((part) => sensitive.test(part))) throw new GuardError("Sensitive path is blocked");
-  if (path.includes(":") || path.includes("\0")) throw new GuardError("Invalid path or alternate data stream");
-  if (process.platform === "win32" && parts(path).some((part) =>
-    /[ .]$/.test(part) && part !== "." || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
+export function assertSafeSegment(part: string): void {
+  if (part === "..") throw new GuardError("Parent traversal is blocked");
+  if (sensitive.test(part)) throw new GuardError("Sensitive path is blocked");
+  if (part.includes(":") || part.includes("\0")) throw new GuardError("Invalid path or alternate data stream");
+  if (process.platform === "win32" &&
+    (/[ .]$/.test(part) && part !== "." || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
     throw new GuardError("Windows device names and ambiguous paths are blocked");
   }
+}
+
+function checkParts(path: string): void {
+  if (path.includes(":") || path.includes("\0")) throw new GuardError("Invalid path or alternate data stream");
+  for (const part of parts(path)) assertSafeSegment(part);
 }
 
 function relativeInside(root: string, path: string): string {
@@ -27,6 +32,18 @@ function relativeInside(root: string, path: string): string {
   return rel;
 }
 
+const rootCache = new Map<string, { value: string; expires: number }>();
+const safeDirCache = new Map<string, number>();
+function getCanonicalRoot(root: string): string {
+  const now = Date.now();
+  const hit = rootCache.get(root);
+  if (hit && hit.expires > now) return hit.value;
+  const value = realpathSync(root);
+  if (rootCache.size >= 32) rootCache.clear();
+  rootCache.set(root, { value, expires: now + 5000 });
+  return value;
+}
+
 export function guardPath(workspaceRoot: string, input: string): string {
   if (typeof input !== "string" || !input) throw new GuardError("A workspace path is required");
   const windows = process.platform === "win32";
@@ -35,7 +52,7 @@ export function guardPath(workspaceRoot: string, input: string): string {
   }
   checkParts(windows ? input.replace(/^[A-Za-z]:[\\/]/, "") : input);
   const root = resolve(workspaceRoot);
-  const canonicalRoot = realpathSync(root);
+  const canonicalRoot = getCanonicalRoot(root);
   const target = isAbsolute(input) ? resolve(input) : resolve(root, input);
   let rel: string;
   try {
@@ -47,18 +64,27 @@ export function guardPath(workspaceRoot: string, input: string): string {
   let current = canonicalRoot;
   for (const part of rel.split(sep).filter(Boolean)) {
     current = join(current, part);
+    const now = Date.now();
+    const dirExpiry = safeDirCache.get(current);
+    if (dirExpiry && dirExpiry > now) continue;
+    let st;
     try {
-      lstatSync(current);
+      st = lstatSync(current);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
-    try {
-      current = realpathSync(current);
-    } catch {
-      throw new GuardError("Unresolvable symbolic link");
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      if (safeDirCache.size >= 256) safeDirCache.clear();
+      safeDirCache.set(current, now + 2000);
+    } else if (st.isSymbolicLink()) {
+      try {
+        current = realpathSync(current);
+      } catch {
+        throw new GuardError("Unresolvable symbolic link");
+      }
+      checkParts(relativeInside(canonicalRoot, current));
     }
-    checkParts(relativeInside(canonicalRoot, current));
   }
   return current;
 }
@@ -149,7 +175,7 @@ export function guardShell(command: string, workspaceRoot = "."): void {
         operand = 0;
         options = true;
       } else if (!value.startsWith(">&")) {
-        redirect = true;
+        throw new GuardError("Shell file redirection is blocked; use write or edit tools");
       }
       continue;
     }
@@ -201,4 +227,20 @@ export function findPosixBash(): string {
   });
   if (!bash) throw new GuardError("POSIX bash is unavailable");
   return bash;
+}
+
+export function isAllowedSpoolRead(targetPath: string, spoolDir: string): boolean {
+  try {
+    const canonicalDir = realpathSync(spoolDir);
+    const resolved = resolve(targetPath);
+    const rel = relative(canonicalDir, resolved);
+    if (!rel || rel.startsWith("..") || rel.includes("/") || rel.includes("\\")) return false;
+    if (!/^out-[a-z0-9-]+\.log$/i.test(rel)) return false;
+    const st = lstatSync(resolved);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }

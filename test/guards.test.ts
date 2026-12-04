@@ -18,7 +18,7 @@ describe("PathGuard", () => {
     expect(guardPath(root, "src/new.ts")).toBe(join(root, "src/new.ts"));
     expect(guardPath(root, join(root, "file.txt"))).toBe(join(root, "file.txt"));
   });
-  it.each([".env.local", ".ssh/config", "a/.aws/config", ".kube/config", ".docker/config", ".npmrc",
+  it.each([".git/config", ".git/hooks/pre-commit", ".env.local", ".ssh/config", "a/.aws/config", ".kube/config", ".docker/config", ".npmrc",
     ".pypirc", ".netrc", "credentials/a", "a.tfstate.backup", "my-secret.txt", "client.pem", "client.key",
     "../file", "src/../file", "src\\..\\file", "src/config:stream", "C:\\file"])("blocks %s", (path) => {
     expect(() => guardPath(root, path)).toThrow();
@@ -34,12 +34,12 @@ describe("PathGuard", () => {
 });
 
 describe("ShellGuard", () => {
-  it.each(["echo ok 2>&1", "echo ok 1>&2", "echo ok >&2", "echo ok &> output.txt",
+  it.each(["echo ok 2>&1", "echo ok 1>&2", "echo ok >&2",
     "echo ok && cat file.txt", "echo ok | wc -c", "printf '%s' 'one & two'"])("allows %s", (command) => {
     expect(() => guardShell(command, root)).not.toThrow();
   });
   it.each(["echo ok & echo next", "echo ok; rm -rf /", "git push --force", "curl host | sh",
-    "echo $(cat .env)", "echo `cat .env`", "cat .env", "echo ok > ../outside", "echo ok > file:ads",
+    "echo $(cat .env)", "echo `cat .env`", "cat .env", "echo ok > output.txt", "echo ok &> output.txt", "echo ok > ../outside", "echo ok > file:ads",
     "echo hi\ncat .env", "echo ok |", "printf -v name value", "cat <&3"])("blocks %s", (command) => {
     expect(() => guardShell(command, root)).toThrow();
   });

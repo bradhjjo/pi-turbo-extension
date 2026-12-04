@@ -1,11 +1,26 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { createBatchTools } from "../src/batch-tools.js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createBatchTools, isSafeLinearRegex } from "../src/batch-tools.js";
+
+const workerStarted = vi.hoisted(() => vi.fn());
+vi.mock("node:worker_threads", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:worker_threads")>();
+  return {
+    ...original,
+    Worker: class extends original.Worker {
+      constructor(...args: ConstructorParameters<typeof original.Worker>) {
+        super(...args);
+        workerStarted();
+      }
+    },
+  };
+});
 
 let root: string;
 let tools: ReturnType<typeof createBatchTools>;
 beforeEach(async () => {
+  workerStarted.mockClear();
   await mkdir(".tmp", { recursive: true });
   root = await mkdtemp(join(process.cwd(), ".tmp", "batch-"));
   tools = createBatchTools(root);
@@ -50,6 +65,45 @@ it("greps 40 files with independent g/y matches and deterministic ordering", asy
   await expect(tools.grep("x".repeat(201))).rejects.toThrow("200");
 });
 
+it("matches safe regexes in process across 300 files", async () => {
+  const names = await files("src", 300, "status=ALERT\r\nexport async function\r\nfoobar\r\nfoo--bar\r\n");
+  expect(await tools.grep("status=ALERT", { path: "src", flags: "gy", limit: 900 })).toEqual(
+    names.slice(0, 200).map((file) => ({ file, line: 1, text: "status=ALERT" })),
+  );
+  expect(await tools.grep("export (?:async )?function", { path: names[0] })).toEqual([
+    { file: names[0], line: 2, text: "export async function" },
+  ]);
+  expect(await tools.grep("^foo.*bar$", { path: names[0] })).toEqual([
+    { file: names[0], line: 3, text: "foobar" },
+    { file: names[0], line: 4, text: "foo--bar" },
+  ]);
+  expect(workerStarted).not.toHaveBeenCalled();
+});
+
+it("classifies uncertain regexes conservatively", () => {
+  const safe = ["status=ALERT", "export (?:async )?function", "^foo.*bar$", "^foo[a-z]+bar$", String.raw`\(a\+\)\|`];
+  const isolated = [
+    String.raw`^(a)\1$`, String.raw`(?<a>x)\k<a>`, "a(?=b)", "a(?!b)", "(?<=a)b", "(?<!a)b",
+    "(a+)+$", "^(a*){2}$", "^(a+|ab)$", "^((a?))+$", "(a|a)(a|a)z", "a+b", "^a+a+b$",
+    "^(?:a?){100}$", "^a{2,4}b$",
+  ];
+  for (const pattern of safe) expect(isSafeLinearRegex(pattern), pattern).toBe(true);
+  for (const pattern of isolated) expect(isSafeLinearRegex(pattern), pattern).toBe(false);
+});
+
+it("keeps worker search semantics for lookahead and multiline anchors", async () => {
+  const [path] = await files("src", 1, "match\nnot match\nfoo--bar\n");
+  const hits = [
+    { file: path, line: 1, text: "match" },
+    { file: path, line: 2, text: "not match" },
+  ];
+  expect(await tools.grep("(?=match)match", { path, flags: "gy" })).toEqual(hits);
+  expect(await tools.grep("^foo.*bar$", { path, flags: "m" })).toEqual([
+    { file: path, line: 3, text: "foo--bar" },
+  ]);
+  expect(workerStarted).toHaveBeenCalledTimes(2);
+});
+
 it("hard-clamps grep matches at 200", async () => {
   await files("src", 3, "match\n".repeat(100));
   expect(await tools.grep("match", { limit: 900 })).toHaveLength(200);
@@ -62,7 +116,7 @@ it("reads 40 files in order and reports refusals without the original paths", as
   expect(result.refusedCalls).toHaveLength(3);
   for (const entry of result.refusedCalls) expect(Object.keys(entry).sort()).toEqual(["reason", "tool"]);
   expect(JSON.stringify(result.refusedCalls)).not.toMatch(/\.env|outside|missing/);
-  await expect(tools.readMany(Array(101).fill(names[0]))).rejects.toThrow("100");
+  await expect(tools.readMany(Array(201).fill(names[0]))).rejects.toThrow("200");
 });
 
 it("leaves the whole batch untouched on dry-run failure and rejects normalized duplicates", async () => {
@@ -87,4 +141,5 @@ it("masks nearby lines and identifies up to five 1-based match lines", async () 
 it("terminates a pathological regex without blocking the parent", async () => {
   await files("src", 1, "a".repeat(120) + "!");
   await expect(tools.grep("(a+)+$")).rejects.toThrow("Regex search timed out");
+  expect(workerStarted).toHaveBeenCalledOnce();
 });

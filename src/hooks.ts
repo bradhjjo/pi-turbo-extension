@@ -3,8 +3,8 @@ import { join } from "node:path";
 import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { createBatchTools, editDiagnostic } from "./batch-tools.js";
 import { disposeWarmWorkers, prewarmWorker } from "./code-exec.js";
-import { INLINE_BYTES, redactJson, runDlpRedaction, spoolRedactedOutput, utf8Prefix, type Json } from "./dlp-spool.js";
-import { findPosixBash, guardPath, guardShell, GuardError } from "./guards.js";
+import { FAST_DLP_HINT, INLINE_BYTES, redactJson, runDlpRedaction, getSpoolDir, spoolRedactedOutput, utf8Prefix, type Json } from "./dlp-spool.js";
+import { findPosixBash, guardPath, guardShell, GuardError, isAllowedSpoolRead } from "./guards.js";
 
 function guardedPiPath(cwd: string, path: unknown, read: boolean): string {
   if (typeof path !== "string") throw new GuardError("A workspace path is required");
@@ -17,6 +17,7 @@ function guardedPiPath(cwd: string, path: unknown, read: boolean): string {
   if (process.platform === "win32") {
     normalized = normalized.replace(/^\/([a-z])(?:\/|$)/i, "$1:/");
   }
+  if (read && isAllowedSpoolRead(normalized, getSpoolDir())) return normalized;
   const guarded = guardPath(cwd, normalized);
   if (read) {
     const nfd = guarded.normalize("NFD");
@@ -61,12 +62,18 @@ export function registerHooks(pi: ExtensionAPI): void {
     if (process.env.PI_TURBO_PROMPT === "0") return;
     const active = new Set(pi.getActiveTools());
     const lines: string[] = [];
-    const search = ["glob", "grep"].filter((tool) => active.has(tool));
-    if (search.length) lines.push(`Use ${search.join(" and ")} to find files and matches in batches.`);
-    const fileTools = ["readMany", "editMany"].filter((tool) => active.has(tool));
-    if (fileTools.length) lines.push(`Group independent file operations with ${fileTools.join(" and ")}.`);
-    const scripts = ["code_exec", "codemode"].filter((tool) => active.has(tool));
-    if (scripts.length) lines.push(`Use ${scripts.join(" or ")} to chain dependent tool calls in one turn.`);
+    const search = [
+      active.has("grep") ? "Use grep for a single pattern search." : "",
+      active.has("glob") ? "Use glob to find files by name." : "",
+    ].filter(Boolean).join(" ");
+    if (search) lines.push(search);
+    if (active.has("readMany")) lines.push("Use readMany to read multiple files (returns object with { files, refusedCalls }; top-level outputs >8KB truncate to 1KB).");
+    if (active.has("editMany")) lines.push("Use editMany to edit multiple files when exact edits are already known upfront.");
+    if (active.has("code_exec")) {
+      lines.push("SINGLE-TURN RULE: Use ONE code_exec to chain two or more dependent steps or aggregate across >4 files (NEVER split inspect+filter+edit into readMany then editMany; inside code_exec, const { files } = await readMany(paths) gets full untruncated text up to 200 paths).");
+    } else if (active.has("codemode")) {
+      lines.push("Use codemode to chain two or more dependent steps or aggregate across files.");
+    }
     if (lines.length) event.systemPromptOptions.sections.pi_turbo_speed = lines.join("\n");
   });
 
@@ -78,6 +85,7 @@ export function registerHooks(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_result", async (event, ctx) => {
+    if (event.toolName === "code_exec") return undefined;
     const dlp = process.env.PI_TURBO_DLP !== "0";
     let { content, details, structuredContent } = event;
     if (event.isError && event.toolName === "edit" && typeof event.input.path === "string") {
@@ -92,32 +100,41 @@ export function registerHooks(pi: ExtensionAPI): void {
     if (!dlp) return content !== event.content ? { content, structuredContent } : undefined;
     let changed = content !== event.content;
     const textBlocks: string[] = [];
-    const rawText = content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
-    const rawStructuredBytes = Buffer.byteLength(JSON.stringify(structuredContent) ?? "");
+    let rawTextBytes = 0;
     content = content.map((item) => {
       if (item.type !== "text") return item;
+      rawTextBytes += Buffer.byteLength(item.text) + 1;
       const text = runDlpRedaction(item.text);
       textBlocks.push(text);
       if (text !== item.text) changed = true;
       return { ...item, text };
     });
+    if (rawTextBytes > 0) rawTextBytes -= 1;
     const rawDetails = jsonValue(details);
-    const cleanDetails = rawDetails === undefined ? undefined : redactJson(rawDetails);
-    if (JSON.stringify(cleanDetails) !== JSON.stringify(rawDetails)) {
+    const rawDetailsStr = rawDetails === undefined ? "" : JSON.stringify(rawDetails);
+    const cleanDetails = rawDetails === undefined ? undefined : (FAST_DLP_HINT.test(rawDetailsStr) ? redactJson(rawDetails) : rawDetails);
+    const cleanDetailsStr = cleanDetails === undefined ? "" : JSON.stringify(cleanDetails);
+    if (cleanDetailsStr !== rawDetailsStr) {
       changed = true;
       details = cleanDetails;
     }
+    const rawStructured = structuredContent === undefined ? undefined : (jsonValue(structuredContent) ?? null);
+    const rawStructuredStr = rawStructured === undefined ? "" : JSON.stringify(rawStructured);
+    let cleanStructuredStr = rawStructuredStr;
     if (structuredContent !== undefined) {
-      const cleaned = redactJson(jsonValue(structuredContent) ?? null);
-      if (JSON.stringify(cleaned) !== JSON.stringify(structuredContent)) {
+      const cleaned = FAST_DLP_HINT.test(rawStructuredStr) ? redactJson(rawStructured as Json) : (rawStructured as Json);
+      cleanStructuredStr = JSON.stringify(cleaned);
+      if (cleanStructuredStr !== rawStructuredStr) {
         changed = true;
         structuredContent = cleaned;
       }
     }
     const text = textBlocks.join("\n");
-    const largest = Math.max(Buffer.byteLength(text), Buffer.byteLength(rawText), rawStructuredBytes,
-      Buffer.byteLength(JSON.stringify(structuredContent) ?? ""), Buffer.byteLength(JSON.stringify(rawDetails) ?? ""),
-      Buffer.byteLength(JSON.stringify(cleanDetails) ?? ""));
+    const largest = Math.max(
+      Buffer.byteLength(text), rawTextBytes,
+      Buffer.byteLength(rawStructuredStr), Buffer.byteLength(cleanStructuredStr),
+      Buffer.byteLength(rawDetailsStr), Buffer.byteLength(cleanDetailsStr),
+    );
     if (largest > INLINE_BYTES) {
       let spoolPath: string | undefined;
       try {

@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 export const INLINE_BYTES = 8192;
 export const SPOOL_BYTES = 1024 * 1024;
+export function getSpoolDir(): string { return join(tmpdir(), "pi-turbo-spool"); }
 const SPOOL_TTL = 60 * 60 * 1000;
 const rules: [string, RegExp][] = [
   ["PEM_PRIVATE_KEY", /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g],
@@ -16,7 +17,10 @@ const rules: [string, RegExp][] = [
   ["OPENAI_TOKEN", /\bsk-(?:(?:proj|svcacct|admin)-)?[A-Za-z0-9_-]{20,}/g],
 ];
 
+export const FAST_DLP_HINT = /-----BEGIN |Bearer[ 	]|eyJ|AIza|AKIA|ASIA|gh[pousr]_|github_pat_|sk-/i;
+const fastHint = FAST_DLP_HINT;
 export function runDlpRedaction(text: string): string {
+  if (!text || !fastHint.test(text)) return text;
   return rules.reduce((value, [name, pattern]) => value.replace(pattern, (secret) => {
     const hash = createHash("sha256").update(secret).digest("hex").slice(0, 8);
     return `[REDACTED:${name}:${hash}]`;
@@ -32,7 +36,7 @@ export function utf8Prefix(text: string, bytes: number): string {
 
 export function spoolRedactedOutput(text: string): string {
   const redacted = runDlpRedaction(text);
-  const directory = join(tmpdir(), "pi-turbo-spool");
+  const directory = getSpoolDir();
   try { mkdirSync(directory, { mode: 0o700 }); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }

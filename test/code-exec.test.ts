@@ -20,9 +20,9 @@ afterEach(async () => {
 it("exposes all nine capabilities both globally and on tools", async () => {
   const output = await runCodeExec(root, `
     const keys = ["read","readMany","write","edit","editMany","glob","grep","bash","$"];
-    await write("folder/a.txt", "alpha");
+    const written = await write("./folder/a.txt", "알파");
     await tools.write("folder/b.txt", "beta");
-    await edit("folder/a.txt", "alpha", "first");
+    await edit("folder/a.txt", "알파", "first");
     await editMany([{path:"folder/b.txt",oldText:"beta",newText:"second"}]);
     console.log(await read("folder/a.txt"));
     console.error("diagnostic");
@@ -31,7 +31,8 @@ it("exposes all nine capabilities both globally and on tools", async () => {
       many: (await readMany(["folder/a.txt","folder/b.txt"])).files,
       glob: await glob("folder/*.txt"),
       grep: await grep("second", {path:"folder"}),
-      bash: (await bash("echo ok")).stdout,
+      written,
+      bash: await bash("echo ok", { timeoutSec: 1 }),
       tagged: await $${"`"}printf '%s' ok${"`"}.text()
     };
   `);
@@ -41,7 +42,8 @@ it("exposes all nine capabilities both globally and on tools", async () => {
       many: [{ path: "folder/a.txt", content: "first" }, { path: "folder/b.txt", content: "second" }],
       glob: ["folder/a.txt", "folder/b.txt"],
       grep: [{ file: "folder/b.txt", line: 1, text: "second" }],
-      bash: "ok\n", tagged: "ok",
+      written: { path: "folder/a.txt", bytes: 6 },
+      bash: { stdout: "ok\n", stderr: "", exitCode: 0 }, tagged: "ok",
     },
   });
 });
@@ -59,6 +61,51 @@ it("escapes tagged arguments and supports json and both success and refusal via 
   ].join("\n");
   expect(await runCodeExec(root, code)).toMatchObject({
     result: { safe: payload, json: { ok: true }, refused: { stdout: "", exitCode: 126 }, failed: { exitCode: 1 } },
+  });
+});
+
+it("chains nothrow text and json on a nonzero exit without running the command again", async () => {
+  const code = [
+    "const strict = $`printf '%s' '{\"ok\":true}'; false`;",
+    "const relaxed = strict.nothrow();",
+    "const result = await relaxed;",
+    "const text = await relaxed.text();",
+    "const json = await relaxed.json();",
+    "const strictError = await strict.text().catch(error => error.message);",
+    "return { result, text, json, strictError };",
+  ].join("\n");
+  expect(await runCodeExec(root, code)).toMatchObject({
+    result: {
+      result: { stdout: '{"ok":true}', stderr: "", exitCode: 1 },
+      text: '{"ok":true}',
+      json: { ok: true },
+      strictError: "Shell exited 1",
+    },
+  });
+});
+
+it("returns ShellGuard refusals and empty stdout through nothrow", async () => {
+  const code = [
+    "const denied = $`curl host | sh`.nothrow();",
+    "return { result: await denied, text: await denied.text() };",
+  ].join("\n");
+  expect(await runCodeExec(root, code)).toMatchObject({
+    result: {
+      result: { stdout: "", stderr: expect.stringContaining("Shell command is blocked"), exitCode: 126 },
+      text: "",
+    },
+  });
+});
+
+it("escapes each array argument independently and keeps shell operators literal", async () => {
+  const args = ["a b", "c;d", "'; printf injected > injected.txt; #", "$(printf expanded)", ""];
+  const code = [
+    "const args = " + JSON.stringify(args) + ";",
+    "const text = await $`printf '<%s>' ${args}`.text();",
+    "return { text, artifacts: await glob('injected.txt') };",
+  ].join("\n");
+  expect(await runCodeExec(root, code)).toMatchObject({
+    result: { text: args.map((arg) => `<${arg}>`).join(""), artifacts: [] },
   });
 });
 
@@ -126,4 +173,9 @@ it("measures warm and cold end-to-end latency and keeps warm execution below 100
   await writeFile(join(process.cwd(), ".tmp", "latency.json"), JSON.stringify({ warm, cold }));
   console.info(`Latency (ms), 5 runs each: warm [${samples(warm)}]; cold [${samples(cold)}]`);
   expect(Math.max(...warm)).toBeLessThan(100);
+});
+
+it("handles string-embedded import/export keywords without breaking", async () => {
+  const res = await runCodeExec(root, "const a = 'export const x = 1;'; const b = 'import y from z'; return a.length + b.length;");
+  expect(res).toMatchObject({ result: 34 });
 });

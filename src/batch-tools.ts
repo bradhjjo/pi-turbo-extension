@@ -6,7 +6,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import { Minimatch } from "minimatch";
 import { Type } from "typebox";
-import { GuardError, guardPath } from "./guards.js";
+import { assertSafeSegment, GuardError, guardPath } from "./guards.js";
 import { runDlpRedaction } from "./dlp-spool.js";
 
 const FILE_BYTES = 1024 * 1024;
@@ -33,43 +33,151 @@ async function listMap<T, R>(items: T[], concurrency: number, map: (item: T) => 
   return results;
 }
 
-async function* walk(root: string, start: string, explicit: Set<string>): AsyncGenerator<string> {
-  const stack = [start];
-  while (stack.length) {
-    const directory = stack.pop()!;
-    const entries = await readdir(guardPath(root, directory), { withFileTypes: true });
-    entries.sort((a, b) => order(a.name, b.name));
-    const children: string[] = [];
-    for (const entry of entries) {
-      if (alwaysExcluded.has(entry.name) || excluded.has(entry.name) && !explicit.has(entry.name)) continue;
-      const path = join(directory, entry.name);
-      try { guardPath(root, path); } catch { continue; }
-      if (entry.isDirectory()) children.push(path);
-      if (entry.isFile() || entry.isSymbolicLink() && (await stat(path)).isFile()) yield path;
+async function walkAll(root: string, start: string, explicit: Set<string>, limit: number): Promise<string[]> {
+  const files: string[] = [];
+  let frontier = [start];
+  while (frontier.length && files.length < limit) {
+    const batch = frontier;
+    frontier = [];
+    const perDir = await listMap(batch, 8, async (directory) => {
+      const entries = await readdir(directory, { withFileTypes: true });
+      entries.sort((a, b) => order(a.name, b.name));
+      const dirs: string[] = [];
+      const dirFiles: string[] = [];
+      for (const entry of entries) {
+        if (alwaysExcluded.has(entry.name) || excluded.has(entry.name) && !explicit.has(entry.name)) continue;
+        const full = join(directory, entry.name);
+        if (entry.isSymbolicLink()) {
+          try {
+            const guarded = guardPath(root, full);
+            if ((await stat(guarded)).isFile()) dirFiles.push(guarded);
+          } catch { continue; }
+        } else {
+          try { assertSafeSegment(entry.name); } catch { continue; }
+          if (entry.isDirectory()) dirs.push(full);
+          else if (entry.isFile()) dirFiles.push(full);
+        }
+      }
+      return { dirs, dirFiles };
+    });
+    for (const { dirs, dirFiles } of perDir) {
+      for (const f of dirFiles) {
+        files.push(f);
+        if (files.length >= limit) break;
+      }
+      if (files.length >= limit) break;
+      frontier.push(...dirs);
     }
-    stack.push(...children.reverse());
   }
+  return files;
+}
+
+async function* walk(root: string, start: string, explicit: Set<string>): AsyncGenerator<string> {
+  const all = await walkAll(root, start, explicit, Number.MAX_SAFE_INTEGER);
+  all.sort(order);
+  for (const file of all) yield file;
 }
 
 type GrepMatch = { file: string; line: number; text: string };
+type GrepInput = { file: string; text: string };
 
-const grepWorkerSource = String.raw`
-const { parentPort, workerData } = require("node:worker_threads");
-const regex = new RegExp(workerData.pattern, workerData.flags);
-parentPort.on("message", files => {
-  const matches = [];
-  for (const { file, text } of files) {
-    const lines = text.split(/\r?\n/);
-    let hitCount = 0;
-    for (let index = 0; index < lines.length && hitCount < workerData.limit; index++) {
-      if (regex.test(lines[index])) {
-        matches.push({ file, line: index + 1, text: lines[index] });
-        hitCount++;
+export function isSafeLinearRegex(pattern: string): boolean {
+  if (pattern.length > 200) return false;
+  let depth = 0;
+  let inClass = false;
+  let quantified = false;
+  let atom: "single" | "group" | undefined;
+  for (let index = 0; index < pattern.length; index++) {
+    const char = pattern[index];
+    if (char === "\\") {
+      const escaped = pattern[++index];
+      if (!escaped || !"dDsSwWbBfnrtv\\^$.*+?()[]{}|/-".includes(escaped)) return false;
+      if (!inClass) atom = escaped === "b" || escaped === "B" ? undefined : "single";
+    } else if (inClass) {
+      if (char === "[") return false;
+      if (char === "]") {
+        inClass = false;
+        atom = "single";
       }
+    } else if (char === "[") {
+      inClass = true;
+    } else if (char === "(") {
+      if (pattern[index + 1] === "?") {
+        if (pattern[index + 2] !== ":") return false;
+        index += 2;
+      }
+      depth++;
+      atom = undefined;
+    } else if (char === ")") {
+      if (depth === 0) return false;
+      depth--;
+      atom = "group";
+    } else if (char === "?" || char === "*" || char === "+") {
+      // A single optional atom gives at most two paths. An unbounded repeat
+      // must consume one character per step and only be tried at input start.
+      if (quantified || !atom || (char !== "?" && (pattern[0] !== "^" || atom !== "single"))) return false;
+      quantified = true;
+      atom = undefined;
+    } else if (char === "|" || char === "{" || char === "}" || char === "]") {
+      return false;
+    } else {
+      atom = char === "^" || char === "$" ? undefined : "single";
     }
   }
-  parentPort.postMessage(matches);
-});
+  return !inClass && depth === 0;
+}
+
+function matchGrepFiles(regex: RegExp, files: GrepInput[], limit: number, literal?: string): GrepMatch[] {
+  const matches: GrepMatch[] = [];
+  const lit = literal && !regex.ignoreCase ? literal : undefined;
+  for (const { file, text } of files) {
+    if (lit !== undefined) {
+      let hit = text.indexOf(lit, 0);
+      if (hit === -1) continue;
+      let line = 1;
+      let pos = 0;
+      let hitCount = 0;
+      while (hit !== -1 && hitCount < limit) {
+        let nl = text.indexOf("\n", pos);
+        while (nl !== -1 && nl < hit) {
+          line++;
+          pos = nl + 1;
+          nl = text.indexOf("\n", pos);
+        }
+        const lineEnd = nl === -1 ? text.length : (nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl);
+        matches.push({ file, line, text: text.slice(pos, lineEnd) });
+        hitCount++;
+        if (nl === -1) break;
+        line++;
+        pos = nl + 1;
+        hit = text.indexOf(lit, pos);
+      }
+      continue;
+    }
+    let pos = 0;
+    let line = 1;
+    let hitCount = 0;
+    const len = text.length;
+    while (pos <= len && hitCount < limit) {
+      const nl = text.indexOf("\n", pos);
+      const end = nl === -1 ? len : (nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl);
+      const slice = text.slice(pos, end);
+      if (regex.test(slice)) {
+        matches.push({ file, line, text: slice });
+        hitCount++;
+      }
+      if (nl === -1) break;
+      pos = nl + 1;
+      line++;
+    }
+  }
+  return matches;
+}
+const grepWorkerSource = `
+const { parentPort, workerData } = require("node:worker_threads");
+const regex = new RegExp(workerData.pattern, workerData.flags);
+const matchFiles = (${matchGrepFiles.toString()});
+parentPort.on("message", files => parentPort.postMessage(matchFiles(regex, files, workerData.limit)));
 `;
 
 function createGrepWorker(pattern: string, flags: string, limit: number) {
@@ -81,7 +189,7 @@ function createGrepWorker(pattern: string, flags: string, limit: number) {
   worker.on("error", (error) => { failure = error; });
   worker.on("exit", (code) => { failure ??= new Error(`Search worker exited (${code})`); });
   return {
-    search(files: { file: string; text: string }[]): Promise<GrepMatch[]> {
+    search(files: GrepInput[]): Promise<GrepMatch[]> {
       if (failure) return Promise.reject(failure);
       return new Promise((resolve, reject) => {
         const cleanup = () => {
@@ -116,9 +224,8 @@ function readSlice(text: string, opts: ReadOptions): string {
   return text.split("\n").slice(start, opts.limit === undefined ? undefined : start + limitOf(opts.limit, Infinity)).join("\n");
 }
 
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 async function readText(path: string): Promise<string> {
-  const info = await stat(path);
-  if (!info.isFile() || info.size > FILE_BYTES) throw new Error("Expected a text file of at most 1 MiB");
   const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const opened = await handle.stat();
@@ -130,7 +237,7 @@ async function readText(path: string): Promise<string> {
       if (!part.bytesRead) break;
       bytesRead += part.bytesRead;
     }
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, bytesRead));
+    const text = utf8Decoder.decode(bytes.subarray(0, bytesRead));
     if (text.includes("\0") || bytesRead !== opened.size) throw new Error("Expected a stable text file");
     return text;
   } finally {
@@ -211,12 +318,17 @@ export function createBatchTools(workspaceRoot: string) {
       const info = await stat(start);
       if (info.isFile()) return matcher.match(display(base, start)) ? [display(root, start)] : [];
       if (!info.isDirectory()) return [];
+      const allFiles = await walkAll(root, start, explicit, Number.MAX_SAFE_INTEGER);
+      allFiles.sort(order);
       const found: string[] = [];
-      for await (const file of walk(root, start, explicit)) {
-        if (matcher.match(display(base, file))) found.push(display(root, file));
-        if (found.length === limit) break;
+      for (const file of allFiles) {
+        const relBase = display(base, file);
+        if (matcher.match(relBase)) {
+          found.push(display(root, file));
+          if (found.length === limit) break;
+        }
       }
-      return found.sort(order);
+      return found;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
@@ -230,32 +342,41 @@ export function createBatchTools(workspaceRoot: string) {
     const matches: GrepMatch[] = [];
     const start = guardPath(root, opts.path ?? ".");
     if (!limit) return matches;
-    const worker = createGrepWorker(regex.source, regex.flags, limit);
+    // Multiline anchors may retry mid-input. Unicode sets can match strings.
+    const inline = !regex.multiline && !regex.flags.includes("v") && isSafeLinearRegex(pattern);
+    const worker = inline ? undefined : createGrepWorker(regex.source, regex.flags, limit);
     const search = async (paths: string[]) => {
-      const files = await listMap(paths, 8, async (path) => {
-        try { return [{ file: display(root, path), text: await readText(guardPath(root, path)) }]; }
+      if (!paths.length) return;
+      const files = await listMap(paths, 16, async (path) => {
+        try { return [{ file: display(root, path), text: await readText(path) }]; }
         catch { return []; }
       });
       const inputs = files.flat();
       if (!inputs.length) return;
-      matches.push(...await worker.search(inputs));
-      matches.sort((a, b) => order(a.file, b.file) || a.line - b.line);
-      matches.length = Math.min(matches.length, limit);
+      const literal = !/[\\^$.*+?()[\]{}|]/.test(pattern) ? pattern : undefined;
+      const found = worker ? await worker.search(inputs) : matchGrepFiles(regex, inputs, limit, literal);
+      matches.push(...found);
+      if (matches.length > limit) {
+        matches.sort((a, b) => order(a.file, b.file) || a.line - b.line);
+        matches.length = limit;
+      }
     };
     try {
       if ((await stat(start)).isDirectory()) {
-        const paths: string[] = [];
-        for await (const file of walk(root, start, new Set(display(root, start).split("/")))) {
-          paths.push(file);
-          if (paths.length === 8) await search(paths.splice(0));
+        const allFiles = await walkAll(root, start, new Set(display(root, start).split("/")), Number.MAX_SAFE_INTEGER);
+        allFiles.sort(order);
+        for (let i = 0; i < allFiles.length; i += 32) {
+          if (matches.length >= limit && display(root, allFiles[i]) > matches[limit - 1].file) break;
+          await search(allFiles.slice(i, i + 32));
         }
-        await search(paths);
+        matches.sort((a, b) => order(a.file, b.file) || a.line - b.line);
+        matches.length = Math.min(matches.length, limit);
       } else {
         await search([start]);
       }
       return matches;
     } finally {
-      await worker.terminate();
+      await worker?.terminate();
     }
   }
 
@@ -264,11 +385,11 @@ export function createBatchTools(workspaceRoot: string) {
   }
 
   async function readMany(paths: string[], opts: ReadOptions = {}) {
-    if (!Array.isArray(paths) || paths.length > 100) throw new Error("readMany accepts at most 100 paths");
+    if (!Array.isArray(paths) || paths.length > 200) throw new Error("readMany accepts at most 200 paths");
     const results = await listMap(paths, 16, async (path) => {
       try {
         const full = guardPath(root, path);
-        return { file: { path: display(root, full), content: await read(full, opts) } };
+        return { file: { path: display(root, full), content: readSlice(await readText(full), opts) } };
       } catch (error) {
         return { refused: { tool: "readMany", reason: message(error) } };
       }
@@ -279,9 +400,9 @@ export function createBatchTools(workspaceRoot: string) {
     };
   }
 
-  async function write(path: string, content: string): Promise<void> {
+  async function write(path: string, content: string): Promise<{ path: string; bytes: number }> {
     if (typeof content !== "string") throw new Error("Expected text content");
-    await serializeWrite(root, async () => {
+    return serializeWrite(root, async () => {
       const full = guardPath(root, path);
       await mkdir(dirname(full), { recursive: true });
       const existing = await stat(full).catch((error: NodeJS.ErrnoException) => {
@@ -296,57 +417,69 @@ export function createBatchTools(workspaceRoot: string) {
       } finally {
         await rm(temp, { force: true });
       }
+      return { path: display(root, full), bytes: Buffer.byteLength(content) };
     });
   }
 
   async function applyEdits(items: EditItem[]) {
     const unique = new Set<string>();
-    const plans: { file: string; original: string; next: string; mode: number }[] = [];
+    const plans: { file: string; original: string; next: string; mode: number; mtimeMs: number; size: number }[] = [];
     if (!Array.isArray(items) || items.length > 50) throw new Error("editMany accepts at most 50 files");
-    for (const { path, oldText, newText } of items) {
+    const validated = items.map(({ path, oldText, newText }) => {
       if (typeof oldText !== "string" || typeof newText !== "string") throw new Error("Expected text replacements");
       const file = guardPath(root, path);
       const key = process.platform === "win32" ? file.toLowerCase() : file;
       if (unique.has(key)) throw new Error("Duplicate edit path");
       unique.add(key);
-      const original = await readText(file);
+      return { file, oldText, newText };
+    });
+    const computed = await listMap(validated, 16, async ({ file, oldText, newText }) => {
+      const [original, info] = await Promise.all([readText(file), stat(file)]);
       const diagnostic = editDiagnostic(original, oldText);
       if (diagnostic) throw new Error(diagnostic);
       const at = original.indexOf(oldText);
       const next = original.slice(0, at) + newText + original.slice(at + oldText.length);
-      plans.push({ file, original, next, mode: (await stat(file)).mode & 0o777 });
-    }
-    const staged: { file: string; temp: string; backup: string; installed: boolean }[] = [];
+      return { file, original, next, mode: info.mode & 0o777, mtimeMs: info.mtimeMs, size: info.size };
+    });
+    plans.push(...computed);
+    const staged: { file: string; temp: string; original: string; mode: number; installed: boolean }[] = [];
     let rollbackFailed = false;
     try {
       for (const plan of plans) {
-        const directory = dirname(guardPath(root, plan.file));
+        const directory = dirname(plan.file);
         const temp = join(directory, `.pi-turbo-${randomUUID()}`);
-        const backup = temp + ".bak";
-        staged.push({ file: plan.file, temp, backup, installed: false });
-        await writeFile(temp, plan.next, { flag: "wx", mode: 0o600 });
-        await writeFile(backup, plan.original, { flag: "wx", mode: 0o600 });
-        await chmod(temp, plan.mode);
-        await chmod(backup, plan.mode);
+        staged.push({ file: plan.file, temp, original: plan.original, mode: plan.mode, installed: false });
       }
-      for (const [index, entry] of staged.entries()) {
-        if (await readText(guardPath(root, entry.file)) !== plans[index].original) throw new Error("File changed during edit");
+      await listMap(plans.map((plan, index) => ({ plan, entry: staged[index] })), 16, async ({ plan, entry }) => {
+        await writeFile(entry.temp, plan.next, { flag: "wx", mode: 0o600 });
+        if (plan.mode !== 0o600) await chmod(entry.temp, plan.mode);
+      });
+      await listMap(plans.map((plan, index) => ({ plan, entry: staged[index] })), 16, async ({ plan, entry }) => {
+        const cur = await stat(entry.file);
+        if (cur.mtimeMs !== plan.mtimeMs || cur.size !== plan.size) {
+          if (await readText(entry.file) !== plan.original) throw new Error("File changed during edit");
+        }
         await rename(entry.temp, entry.file);
         entry.installed = true;
-      }
+      });
     } catch (error) {
-      for (const entry of staged.reverse()) {
+      for (const entry of [...staged].reverse()) {
         if (!entry.installed) continue;
-        try { await rename(entry.backup, guardPath(root, entry.file)); entry.installed = false; }
-        catch { rollbackFailed = true; }
+        const rb = join(dirname(entry.file), `.pi-turbo-rb-${randomUUID()}`);
+        try {
+          await writeFile(rb, entry.original, { flag: "wx", mode: 0o600 });
+          if (entry.mode !== 0o600) await chmod(rb, entry.mode);
+          await rename(rb, entry.file);
+          entry.installed = false;
+        } catch {
+          await rm(rb, { force: true }).catch(() => {});
+          rollbackFailed = true;
+        }
       }
-      if (rollbackFailed) throw new Error("Edit rollback failed. Local backup files remain beside affected files.", { cause: error });
+      if (rollbackFailed) throw new Error("Edit rollback failed.", { cause: error });
       throw error;
     } finally {
-      await Promise.allSettled(staged.flatMap((entry) => [
-        rm(entry.temp, { force: true }),
-        ...(!rollbackFailed || !entry.installed ? [rm(entry.backup, { force: true })] : []),
-      ]));
+      await Promise.allSettled(staged.map((entry) => rm(entry.temp, { force: true })));
     }
     return { edited: plans.map(({ file }) => display(root, file)) };
   }
@@ -384,8 +517,8 @@ export function registerBatchTools(pi: ExtensionAPI): void {
     },
   });
   pi.registerTool({
-    name: "readMany", label: "Read many", description: "Read up to 100 workspace text files at once.",
-    parameters: Type.Object({ paths: Type.Array(Type.String(), { maxItems: 100 }), ...readOpts }),
+    name: "readMany", label: "Read many", description: "Read small batches of workspace text files for inspection only (outputs >8KB truncate to 1KB). If you will filter, aggregate, or edit based on contents, use ONE code_exec call with await readMany() instead.",
+    parameters: Type.Object({ paths: Type.Array(Type.String(), { maxItems: 200 }), ...readOpts }),
     outputSchema: Type.Object({
       files: Type.Array(Type.Object({ path: Type.String(), content: Type.String() })),
       refusedCalls: Type.Array(Type.Object({ tool: Type.String(), reason: Type.String() })),

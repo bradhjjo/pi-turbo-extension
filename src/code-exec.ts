@@ -36,7 +36,28 @@ const sandboxSetup = String.raw`
   const statics = Object.fromEntries(names.filter(name => name !== "$").map(name =>
     [name, (...args) => call(name, args)]
   ));
-  const shellArg = (value) => "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
+  const quoteShellArg = (value) => "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
+  const shellArg = (value) => Array.isArray(value) ? value.map(quoteShellArg).join(" ") : quoteShellArg(value);
+
+  class ShellCall {
+    constructor(promise, allowFailure = false) {
+      this._p = promise;
+      this._allowFailure = allowFailure;
+      this._p.catch(() => {});
+    }
+    async checked() {
+      const result = await this._p;
+      if (!this._allowFailure && result.exitCode !== 0) {
+        throw new Error(result.stderr || "Shell exited " + result.exitCode);
+      }
+      return result;
+    }
+    then(resolve, reject) { return this.checked().then(resolve, reject); }
+    async text() { return (await this.checked()).stdout; }
+    async json() { return jsonParse(await this.text()); }
+    nothrow() { return this._allowFailure ? this : new ShellCall(this._p, true); }
+  }
+
   const shell = (strings, ...values) => {
     if (!Array.isArray(strings) || !Array.isArray(strings.raw)) throw new TypeError("$ requires a tagged template");
     const command = strings.reduce((text, chunk, i) => {
@@ -56,22 +77,7 @@ const sandboxSetup = String.raw`
       }
       return text + (i ? shellArg(values[i - 1]) : "") + chunk;
     }, "");
-    class ShellCall {
-      constructor() {
-        this._p = call("$", [command]);
-        this._p.catch(() => {});
-      }
-      async checked() {
-        const result = await this._p;
-        if (result.exitCode !== 0) throw new Error(result.stderr || "Shell exited " + result.exitCode);
-        return result;
-      }
-      then(resolve, reject) { return this.checked().then(resolve, reject); }
-      async text() { return (await this.checked()).stdout; }
-      async json() { return jsonParse(await this.text()); }
-      nothrow() { return this._p; }
-    }
-    return new ShellCall();
+    return new ShellCall(call("$", [command]));
   };
   const tools = Object.freeze({ ...statics, $: shell });
   const print = (stream) => (...values) => log(stream, values.map(value => {
@@ -124,27 +130,26 @@ async function workerMain(
   process.stdout.write = ((value: string | Uint8Array) => { append("stdout", String(value)); return true; }) as typeof process.stdout.write;
   process.stderr.write = ((value: string | Uint8Array) => { append("stderr", String(value)); return true; }) as typeof process.stderr.write;
   const send = (message: WorkerMessage) => process.send?.(message);
-
+  const bridge = vm.newFunction("turboBridge", (name, raw) => {
+    if (calls >= config.maxCalls) throw new Error("Capability call limit exceeded");
+    const id = ++calls;
+    const args = JSON.parse(raw.toString()) as Json[];
+    const deferred = vm.newPromise();
+    pending.set(id, deferred);
+    send({ kind: "call", id, name: name.toString() as Capability, args });
+    return deferred.handle;
+  });
+  const log = vm.newFunction("turboLog", (stream, value) => { append(stream.toString(), value.toString()); return vm.undefined; });
+  vm.setProp(vm.global, "__turboBridge", bridge);
+  vm.setProp(vm.global, "__turboLog", log);
+  bridge.dispose();
+  log.dispose();
+  vm.evalCode(config.setup + `(__turboBridge, __turboLog, ${JSON.stringify(config.capabilities)});`).dispose();
   const execute = async (job: PreparedRun): Promise<void> => {
     let output: Omit<CodeExecOutput, "stdout" | "stderr">;
     try {
       run = job;
       process.chdir(job.root);
-      const bridge = vm.newFunction("turboBridge", (name, raw) => {
-        if (calls >= config.maxCalls) throw new Error("Capability call limit exceeded");
-        const id = ++calls;
-        const args = JSON.parse(raw.toString()) as Json[];
-        const deferred = vm.newPromise();
-        pending.set(id, deferred);
-        send({ kind: "call", id, name: name.toString() as Capability, args });
-        return deferred.handle;
-      });
-      const log = vm.newFunction("turboLog", (stream, value) => { append(stream.toString(), value.toString()); return vm.undefined; });
-      vm.setProp(vm.global, "__turboBridge", bridge);
-      vm.setProp(vm.global, "__turboLog", log);
-      bridge.dispose();
-      log.dispose();
-      vm.evalCode(config.setup + `(__turboBridge, __turboLog, ${JSON.stringify(config.capabilities)});`).dispose();
       const evaluation = vm.evalCode(job.source, job.entry, EvalFlags.TYPE_MODULE);
       vm.executePendingJobs();
       const completion = await vm.resolvePromise(evaluation);
@@ -199,9 +204,18 @@ interface SyntaxNode {
   [key: string]: unknown;
 }
 
+const IMPORT_EXPORT_RE = /(?:^|;)\s*import\b|\bimport\s*\(/m;
 async function prepareRun(root: string, code: string): Promise<PreparedRun> {
   const entry = "data:text/javascript,pi-turbo";
   const modules: Record<string, string> = Object.create(null);
+  if (!IMPORT_EXPORT_RE.test(code)) {
+    const source = `const __turboSerialize = JSON.stringify;
+export default __turboSerialize(await (async () => {
+${code}
+})(), (_key, value) =>
+  typeof value === "bigint" ? value.toString() : value) ?? "null";`;
+    return { root, entry, source, modules };
+  }
   let moduleBytes = 0;
   const { read } = createBatchTools(root);
   const seen = new Set<string>();
@@ -293,12 +307,12 @@ function installExitHook(): void {
 
 function unref(worker: Worker): void {
   worker.child.unref();
-  worker.child.channel?.unref();
+  worker.child.channel?.unref?.();
 }
 
-function stopWorker(worker: Worker): void {
+function stopWorker(worker: Worker, force = false): void {
   clearTimeout(worker.expiry);
-  worker.child.kill();
+  worker.child.kill(force ? "SIGKILL" : undefined);
   unref(worker);
 }
 
@@ -314,9 +328,15 @@ function createWorker(): Worker {
 import { readFile } from "node:fs/promises";
 (${workerMain.toString()})(${JSON.stringify(config)}, quickjs, readFile).catch(error =>
   process.send({ kind: "boot_error", error: String(error) }, () => process.exit(1)));`;
-  const child = spawn(process.execPath, ["--input-type=module", "--eval", script], {
+  // Standalone Bun builds report the Pi executable as execPath.
+  const embeddedBun = Boolean(process.versions.bun);
+  const child = spawn(embeddedBun ? "node" : process.execPath, ["--input-type=module", "--eval", script], {
     cwd: tmpdir(), stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
-    env: { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR },
+    serialization: "advanced",
+    env: {
+      ...(embeddedBun ? { PATH: process.env.PATH } : {}),
+      SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,
+    },
   });
   const readyPromise = new Promise<void>((resolve, reject) => {
     child.once("message", (message: WorkerMessage) => {
@@ -412,8 +432,14 @@ function capabilities(root: string, signal: AbortSignal) {
     editMany: (items: EditItem[]) => tools.editMany(items),
     glob: (pattern: string, opts?: Parameters<typeof tools.glob>[1]) => tools.glob(pattern, opts),
     grep: tools.grep,
-    bash: async (command: string) => {
-      const result = await shell(root, command, signal);
+    bash: async (command: string, opts?: { timeoutSec?: number }) => {
+      const timeoutSec = opts?.timeoutSec;
+      if (timeoutSec !== undefined && (!Number.isFinite(timeoutSec) || timeoutSec < 0.001 || timeoutSec > MAX_TIMEOUT_SEC)) {
+        throw new Error(`bash timeoutSec must be between 0.001 and ${MAX_TIMEOUT_SEC}`);
+      }
+      const deadline = timeoutSec === undefined ? undefined : AbortSignal.timeout(Math.ceil(timeoutSec * 1000));
+      const result = await shell(root, command, deadline ? AbortSignal.any([signal, deadline]) : signal);
+      if (deadline?.aborted) throw new Error("Shell command timed out");
       if (result.exitCode !== 0) throw new Error(result.stderr || `Shell exited ${result.exitCode}`);
       return result;
     },
@@ -441,10 +467,11 @@ export async function runCodeExec(workspaceRoot: string, code: string, options: 
     clearTimeout(warm.expiry);
   }
   const worker = warm ?? createWorker();
-  // Replenish after completion so startup work does not contend with the active worker.
+  // Replenish next standby asynchronously so consecutive code_exec calls stay warm.
+  setImmediate(() => void prewarmWorker(root).catch(() => {}));
   const mode = warm ? "warm" : "cold";
   worker.child.ref();
-  worker.child.channel?.ref();
+  worker.child.channel?.ref?.();
   const controller = new AbortController();
   const methods = capabilities(root, controller.signal);
   const timeout = Number.isFinite(options.timeoutSec) ? Math.min(MAX_TIMEOUT_SEC, Math.max(0.001, options.timeoutSec!)) : DEFAULT_TIMEOUT_SEC;
@@ -512,9 +539,23 @@ export async function runCodeExec(workspaceRoot: string, code: string, options: 
 export function registerCodeExec(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "code_exec", label: "Code exec",
-    description: "Run JavaScript with guarded workspace file tools and POSIX shell capabilities. Use return for the result. " +
+    description: [
+      "Run JavaScript with guarded workspace file tools and POSIX shell capabilities. Use return for the result.",
       "QuickJS WASM sandbox: Node built-ins (node:fs, node:path, process, Buffer, fetch) are unavailable; " +
-      "use only the 9 provided capabilities and workspace-relative ESM imports.",
+        "use only the 9 provided capabilities and workspace-relative ESM imports.",
+      "Await these capabilities:",
+      "read(path, opts?) -> string",
+      "readMany(paths, opts?) -> { files: { path, content }[], refusedCalls: { tool, reason }[] }",
+      "write(path, content) -> { path, bytes }",
+      "edit(path, oldText, newText) -> { edited: string[] }",
+      "editMany(items: { path, oldText, newText }[]) -> { edited: string[] }",
+      "glob(pattern, opts?) -> string[]",
+      "grep(pattern, opts?) -> { file, line, text }[]",
+      "bash(cmd, opts?) -> { stdout, stderr, exitCode }. Supports opts.timeoutSec and throws on failure.",
+      "$`cmd ${arg}` returns a shell call with .text(), .json(), and .nothrow().",
+      "Array interpolations expand to individually quoted arguments. Chain .nothrow().text() or .nothrow().json() to use stdout on nonzero exit.",
+      "For batch reads, use const { files } = await readMany(paths).",
+    ].join("\n"),
     parameters: Type.Object({
       code: Type.String({ maxLength: MAX_CODE_BYTES }),
       timeoutSec: Type.Optional(Type.Number({ minimum: 0.001, maximum: MAX_TIMEOUT_SEC })),

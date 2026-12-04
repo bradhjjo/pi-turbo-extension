@@ -68,6 +68,36 @@ it("documents the QuickJS sandbox restrictions in the registered code_exec tool"
   );
 });
 
+it("documents all nine code_exec capability signatures and return shapes", () => {
+  const description = harness().tools.get("code_exec")?.description;
+  for (const signature of [
+    "read(path, opts?) -> string",
+    "readMany(paths, opts?) -> { files: { path, content }[], refusedCalls: { tool, reason }[] }",
+    "write(path, content) -> { path, bytes }",
+    "edit(path, oldText, newText) -> { edited: string[] }",
+    "editMany(items: { path, oldText, newText }[]) -> { edited: string[] }",
+    "glob(pattern, opts?) -> string[]",
+    "grep(pattern, opts?) -> { file, line, text }[]",
+    "bash(cmd, opts?) -> { stdout, stderr, exitCode }",
+    "$`cmd ${arg}` returns a shell call with .text(), .json(), and .nothrow()",
+    "const { files } = await readMany(paths)",
+  ]) {
+    expect(description).toContain(signature);
+  }
+});
+
+it("guides tool choice and object destructuring in four lines", () => {
+  vi.stubEnv("PI_TURBO_WARM", "0");
+  const event = prompt();
+  harness().event("before_agent_start", event);
+  const lines = event.systemPromptOptions.sections.pi_turbo_speed.split("\n");
+  expect(lines).toHaveLength(4);
+  expect(lines[0]).toContain("grep for a single pattern search");
+  expect(lines[1]).toMatch(/readMany to read multiple files.*object with \{ files, refusedCalls \}/);
+  expect(lines[2]).toContain("editMany to edit multiple files");
+  expect(lines[3]).toMatch(/code_exec to chain two or more dependent steps or aggregate.*const \{ files \} = await readMany/);
+});
+
 it("adds at most four lines using only active tools", () => {
   const extension = harness(["glob", "readMany", "codemode"]);
   const event = prompt();
@@ -145,4 +175,15 @@ it("prewarms an active code tool and disposes it on session shutdown", async () 
   const replacement = prewarmWorker(root);
   expect(replacement).not.toBe(initial);
   await replacement;
+});
+
+it("allows read-only access to own spool files while blocking writes to spool", async () => {
+  const { spoolRedactedOutput } = await import("../src/dlp-spool.js");
+  const spoolPath = spoolRedactedOutput("hello spool ".repeat(1000));
+  const ws = join(root, "sub-workspace");
+  await mkdir(ws, { recursive: true });
+  const extension = harness();
+  const toolCall = extension.hooks.get("tool_call")!;
+  expect(toolCall({ toolName: "read", input: { path: spoolPath } }, { cwd: ws })).toBeUndefined();
+  expect(toolCall({ toolName: "write", input: { path: spoolPath, content: "x" } }, { cwd: ws })).toMatchObject({ block: true });
 });
