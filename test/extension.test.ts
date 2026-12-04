@@ -1,4 +1,4 @@
-import type { BeforeAgentStartEvent, ExtensionAPI, ToolCallEvent, ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import { createReadTool, type BeforeAgentStartEvent, type ExtensionAPI, type ToolCallEvent, type ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -58,6 +58,16 @@ it("registers five tools and four hooks with Pi-compatible structured results", 
   const result = await tool.execute("parent/1", { pattern: "*.txt" }, undefined, undefined, ctx);
   expect(result.structuredContent).toEqual(["a.txt"]);
   expect(tool.outputSchema).toBeDefined();
+});
+
+it("registers a grep replacement with flags and includes files listed in .gitignore", async () => {
+  const tool = harness().tools.get("grep")!;
+  expect(tool.parameters).toHaveProperty("properties.flags");
+  await writeFile(join(root, ".gitignore"), "ignored.txt\n");
+  await writeFile(join(root, "ignored.txt"), "TARGET\n");
+  const ctx = { cwd: root } as Parameters<typeof tool.execute>[4];
+  const result = await tool.execute("grep/1", { pattern: "target", flags: "i" }, undefined, undefined, ctx);
+  expect(result.structuredContent).toEqual([{ file: "ignored.txt", line: 1, text: "TARGET" }]);
 });
 
 it("documents the QuickJS sandbox restrictions in the registered code_exec tool", () => {
@@ -175,6 +185,29 @@ it("prewarms an active code tool and disposes it on session shutdown", async () 
   const replacement = prewarmWorker(root);
   expect(replacement).not.toBe(initial);
   await replacement;
+});
+
+it("returns native spool read pages without re-spooling and still masks secrets", async () => {
+  const { spoolSections } = await import("../src/dlp-spool.js");
+  const spoolPath = spoolSections({ text: "한글🙂".repeat(10_000) });
+  const ws = join(root, "sub-workspace");
+  await mkdir(ws);
+  const extension = harness();
+  const input = { path: spoolPath };
+  expect(extension.hooks.get("tool_call")!({ toolName: "read", input }, { cwd: ws })).toBeUndefined();
+  const page = await createReadTool(ws).execute("native/1", input);
+  const first = page.content[0];
+  if (first.type !== "text") throw new Error("Expected text spool page");
+  expect(first.text).toContain("=== text ===\n한글🙂");
+  expect(Buffer.byteLength(first.text)).toBeGreaterThan(8192);
+  const key = "AKIA" + "6".repeat(16);
+  const event: ToolResultEvent = {
+    type: "tool_result", toolCallId: "1", toolName: "read", input, isError: false,
+    content: [{ type: "text", text: `${key}\n${first.text}` }], details: page.details,
+  };
+  const result = await extension.hooks.get("tool_result")!(event, { cwd: ws }) as { content: { text: string }[] };
+  expect(result.content[0].text).toMatch(/^\[REDACTED:AWS_ACCESS_KEY:[a-f0-9]{8}\]/);
+  expect(result.content[0].text.endsWith(first.text)).toBe(true);
 });
 
 it("allows read-only access to own spool files while blocking writes to spool", async () => {

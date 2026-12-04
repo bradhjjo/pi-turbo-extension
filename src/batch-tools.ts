@@ -24,58 +24,41 @@ function message(error: unknown): string {
 async function listMap<T, R>(items: T[], concurrency: number, map: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = [];
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(items.length, concurrency) }, async () => {
-    while (next < items.length) {
+  let failure: { error: unknown } | undefined;
+  await Promise.allSettled(Array.from({ length: Math.min(items.length, concurrency) }, async () => {
+    while (!failure && next < items.length) {
       const index = next++;
-      results[index] = await map(items[index]);
+      try { results[index] = await map(items[index]); }
+      catch (error) { failure ??= { error }; }
     }
   }));
+  if (failure) throw failure.error;
   return results;
 }
 
-async function walkAll(root: string, start: string, explicit: Set<string>, limit: number): Promise<string[]> {
-  const files: string[] = [];
-  let frontier = [start];
-  while (frontier.length && files.length < limit) {
-    const batch = frontier;
-    frontier = [];
-    const perDir = await listMap(batch, 8, async (directory) => {
-      const entries = await readdir(directory, { withFileTypes: true });
-      entries.sort((a, b) => order(a.name, b.name));
-      const dirs: string[] = [];
-      const dirFiles: string[] = [];
-      for (const entry of entries) {
-        if (alwaysExcluded.has(entry.name) || excluded.has(entry.name) && !explicit.has(entry.name)) continue;
-        const full = join(directory, entry.name);
-        if (entry.isSymbolicLink()) {
-          try {
-            const guarded = guardPath(root, full);
-            if ((await stat(guarded)).isFile()) dirFiles.push(guarded);
-          } catch { continue; }
-        } else {
-          try { assertSafeSegment(entry.name); } catch { continue; }
-          if (entry.isDirectory()) dirs.push(full);
-          else if (entry.isFile()) dirFiles.push(full);
-        }
-      }
-      return { dirs, dirFiles };
-    });
-    for (const { dirs, dirFiles } of perDir) {
-      for (const f of dirFiles) {
-        files.push(f);
-        if (files.length >= limit) break;
-      }
-      if (files.length >= limit) break;
-      frontier.push(...dirs);
+type SearchFile = { path: string; target?: string };
+
+async function* sortedFiles(root: string, directory: string, explicit: Set<string>): AsyncGenerator<SearchFile> {
+  const entries = await readdir(directory, { withFileTypes: true });
+  // Sort a subtree by its full path prefix: a.txt comes before a/child.txt.
+  const key = (entry: (typeof entries)[number]) => entry.isDirectory() ? `${entry.name}/` : entry.name;
+  entries.sort((a, b) => order(key(a), key(b)));
+  for (const entry of entries) {
+    if (alwaysExcluded.has(entry.name) || excluded.has(entry.name) && !explicit.has(entry.name)) continue;
+    try { assertSafeSegment(entry.name); } catch { continue; }
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) yield* sortedFiles(root, path, explicit);
+    else if (entry.isFile()) yield { path };
+    else if (entry.isSymbolicLink()) {
+      let target: string;
+      try {
+        target = guardPath(root, path);
+        if (!(await stat(target)).isFile()) continue;
+      } catch { continue; }
+      // Order and report by link path; use only the validated target for reads.
+      yield { path, target };
     }
   }
-  return files;
-}
-
-async function* walk(root: string, start: string, explicit: Set<string>): AsyncGenerator<string> {
-  const all = await walkAll(root, start, explicit, Number.MAX_SAFE_INTEGER);
-  all.sort(order);
-  for (const file of all) yield file;
 }
 
 type GrepMatch = { file: string; line: number; text: string };
@@ -131,13 +114,15 @@ function matchGrepFiles(regex: RegExp, files: GrepInput[], limit: number, litera
   const matches: GrepMatch[] = [];
   const lit = literal && !regex.ignoreCase ? literal : undefined;
   for (const { file, text } of files) {
+    const remaining = limit - matches.length;
+    if (remaining <= 0) break;
     if (lit !== undefined) {
       let hit = text.indexOf(lit, 0);
       if (hit === -1) continue;
       let line = 1;
       let pos = 0;
       let hitCount = 0;
-      while (hit !== -1 && hitCount < limit) {
+      while (hit !== -1 && hitCount < remaining) {
         let nl = text.indexOf("\n", pos);
         while (nl !== -1 && nl < hit) {
           line++;
@@ -158,7 +143,7 @@ function matchGrepFiles(regex: RegExp, files: GrepInput[], limit: number, litera
     let line = 1;
     let hitCount = 0;
     const len = text.length;
-    while (pos <= len && hitCount < limit) {
+    while (pos <= len && hitCount < remaining) {
       const nl = text.indexOf("\n", pos);
       const end = nl === -1 ? len : (nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl);
       const slice = text.slice(pos, end);
@@ -177,19 +162,19 @@ const grepWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
 const regex = new RegExp(workerData.pattern, workerData.flags);
 const matchFiles = (${matchGrepFiles.toString()});
-parentPort.on("message", files => parentPort.postMessage(matchFiles(regex, files, workerData.limit)));
+parentPort.on("message", ({ files, limit }) => parentPort.postMessage(matchFiles(regex, files, limit)));
 `;
 
-function createGrepWorker(pattern: string, flags: string, limit: number) {
+function createGrepWorker(pattern: string, flags: string) {
   const worker = new Worker(grepWorkerSource, {
-    eval: true, workerData: { pattern, flags, limit },
+    eval: true, workerData: { pattern, flags },
     resourceLimits: { maxOldGenerationSizeMb: 64 },
   });
   let failure: Error | undefined;
   worker.on("error", (error) => { failure = error; });
   worker.on("exit", (code) => { failure ??= new Error(`Search worker exited (${code})`); });
   return {
-    search(files: GrepInput[]): Promise<GrepMatch[]> {
+    search(files: GrepInput[], limit: number): Promise<GrepMatch[]> {
       if (failure) return Promise.reject(failure);
       return new Promise((resolve, reject) => {
         const cleanup = () => {
@@ -205,7 +190,7 @@ function createGrepWorker(pattern: string, flags: string, limit: number) {
         worker.once("message", result);
         worker.once("error", error);
         worker.once("exit", exit);
-        worker.postMessage(files);
+        worker.postMessage({ files, limit });
       });
     },
     terminate: () => worker.terminate(),
@@ -290,9 +275,14 @@ export function editDiagnostic(content: string, oldText: string): string | undef
 
 const editQueues = new Map<string, Promise<unknown>>();
 
-async function serializeWrite<T>(root: string, write: () => Promise<T>): Promise<T> {
+async function serializeWrite<T>(root: string, signal: AbortSignal | undefined, write: () => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
   const previous = editQueues.get(root);
-  const operation = previous ? previous.catch(() => {}).then(write) : write();
+  const run = async () => {
+    signal?.throwIfAborted();
+    return write();
+  };
+  const operation = previous ? previous.catch(() => {}).then(run) : run();
   editQueues.set(root, operation);
   try { return await operation; } finally { if (editQueues.get(root) === operation) editQueues.delete(root); }
 }
@@ -318,10 +308,8 @@ export function createBatchTools(workspaceRoot: string) {
       const info = await stat(start);
       if (info.isFile()) return matcher.match(display(base, start)) ? [display(root, start)] : [];
       if (!info.isDirectory()) return [];
-      const allFiles = await walkAll(root, start, explicit, Number.MAX_SAFE_INTEGER);
-      allFiles.sort(order);
       const found: string[] = [];
-      for (const file of allFiles) {
+      for await (const { path: file } of sortedFiles(root, start, explicit)) {
         const relBase = display(base, file);
         if (matcher.match(relBase)) {
           found.push(display(root, file));
@@ -344,35 +332,35 @@ export function createBatchTools(workspaceRoot: string) {
     if (!limit) return matches;
     // Multiline anchors may retry mid-input. Unicode sets can match strings.
     const inline = !regex.multiline && !regex.flags.includes("v") && isSafeLinearRegex(pattern);
-    const worker = inline ? undefined : createGrepWorker(regex.source, regex.flags, limit);
-    const search = async (paths: string[]) => {
-      if (!paths.length) return;
-      const files = await listMap(paths, 16, async (path) => {
-        try { return [{ file: display(root, path), text: await readText(path) }]; }
+    const worker = inline ? undefined : createGrepWorker(regex.source, regex.flags);
+    const literal = !/[\\^$.*+?()[\]{}|]/.test(pattern) ? pattern : undefined;
+    const search = async (batch: SearchFile[]) => {
+      const files = await listMap(batch, 16, async ({ path, target }) => {
+        try { return [{ file: display(root, path), text: await readText(target ?? path) }]; }
         catch { return []; }
       });
       const inputs = files.flat();
       if (!inputs.length) return;
-      const literal = !/[\\^$.*+?()[\]{}|]/.test(pattern) ? pattern : undefined;
-      const found = worker ? await worker.search(inputs) : matchGrepFiles(regex, inputs, limit, literal);
+      const remaining = limit - matches.length;
+      const found = worker ? await worker.search(inputs, remaining) : matchGrepFiles(regex, inputs, remaining, literal);
       matches.push(...found);
-      if (matches.length > limit) {
-        matches.sort((a, b) => order(a.file, b.file) || a.line - b.line);
-        matches.length = limit;
-      }
     };
     try {
       if ((await stat(start)).isDirectory()) {
-        const allFiles = await walkAll(root, start, new Set(display(root, start).split("/")), Number.MAX_SAFE_INTEGER);
-        allFiles.sort(order);
-        for (let i = 0; i < allFiles.length; i += 32) {
-          if (matches.length >= limit && display(root, allFiles[i]) > matches[limit - 1].file) break;
-          await search(allFiles.slice(i, i + 32));
+        const batch: SearchFile[] = [];
+        // Start small for low limits, but ramp up on sparse searches.
+        let batchSize = Math.min(32, limit);
+        for await (const file of sortedFiles(root, start, new Set(display(root, start).split("/")))) {
+          batch.push(file);
+          if (batch.length < batchSize) continue;
+          await search(batch);
+          batch.length = 0;
+          if (matches.length >= limit) break;
+          batchSize = Math.min(32, batchSize * 2);
         }
-        matches.sort((a, b) => order(a.file, b.file) || a.line - b.line);
-        matches.length = Math.min(matches.length, limit);
+        if (batch.length) await search(batch);
       } else {
-        await search([start]);
+        await search([{ path: start }]);
       }
       return matches;
     } finally {
@@ -400,9 +388,9 @@ export function createBatchTools(workspaceRoot: string) {
     };
   }
 
-  async function write(path: string, content: string): Promise<{ path: string; bytes: number }> {
+  async function write(path: string, content: string, signal?: AbortSignal): Promise<{ path: string; bytes: number }> {
     if (typeof content !== "string") throw new Error("Expected text content");
-    return serializeWrite(root, async () => {
+    return serializeWrite(root, signal, async () => {
       const full = guardPath(root, path);
       await mkdir(dirname(full), { recursive: true });
       const existing = await stat(full).catch((error: NodeJS.ErrnoException) => {
@@ -413,7 +401,9 @@ export function createBatchTools(workspaceRoot: string) {
       try {
         await writeFile(temp, content, { flag: "wx", mode: existing ? 0o600 : 0o644 });
         if (existing) await chmod(temp, existing.mode & 0o777);
-        await rename(temp, guardPath(root, full));
+        const destination = guardPath(root, full);
+        signal?.throwIfAborted();
+        await rename(temp, destination);
       } finally {
         await rm(temp, { force: true });
       }
@@ -421,7 +411,7 @@ export function createBatchTools(workspaceRoot: string) {
     });
   }
 
-  async function applyEdits(items: EditItem[]) {
+  async function applyEdits(items: EditItem[], signal?: AbortSignal) {
     const unique = new Set<string>();
     const plans: { file: string; original: string; next: string; mode: number; mtimeMs: number; size: number }[] = [];
     if (!Array.isArray(items) || items.length > 50) throw new Error("editMany accepts at most 50 files");
@@ -451,17 +441,20 @@ export function createBatchTools(workspaceRoot: string) {
         staged.push({ file: plan.file, temp, original: plan.original, mode: plan.mode, installed: false });
       }
       await listMap(plans.map((plan, index) => ({ plan, entry: staged[index] })), 16, async ({ plan, entry }) => {
+        signal?.throwIfAborted();
         await writeFile(entry.temp, plan.next, { flag: "wx", mode: 0o600 });
         if (plan.mode !== 0o600) await chmod(entry.temp, plan.mode);
       });
-      await listMap(plans.map((plan, index) => ({ plan, entry: staged[index] })), 16, async ({ plan, entry }) => {
+      for (const [index, entry] of staged.entries()) {
+        const plan = plans[index];
         const cur = await stat(entry.file);
         if (cur.mtimeMs !== plan.mtimeMs || cur.size !== plan.size) {
           if (await readText(entry.file) !== plan.original) throw new Error("File changed during edit");
         }
+        signal?.throwIfAborted();
         await rename(entry.temp, entry.file);
         entry.installed = true;
-      });
+      }
     } catch (error) {
       for (const entry of [...staged].reverse()) {
         if (!entry.installed) continue;
@@ -484,12 +477,12 @@ export function createBatchTools(workspaceRoot: string) {
     return { edited: plans.map(({ file }) => display(root, file)) };
   }
 
-  async function editMany(items: EditItem[]) {
-    return serializeWrite(root, () => applyEdits(items));
+  async function editMany(items: EditItem[], signal?: AbortSignal) {
+    return serializeWrite(root, signal, () => applyEdits(items, signal));
   }
 
-  return { glob, grep, read, readMany, write, editMany, edit: (path: string, oldText: string, newText: string) =>
-    editMany([{ path, oldText, newText }]) };
+  return { glob, grep, read, readMany, write, editMany, edit: (path: string, oldText: string, newText: string, signal?: AbortSignal) =>
+    editMany([{ path, oldText, newText }], signal) };
 }
 
 const pathOpts = { path: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 0 })) };
@@ -532,8 +525,8 @@ export function registerBatchTools(pi: ExtensionAPI): void {
     name: "editMany", label: "Edit many", description: "Replace one unique text match per file across up to 50 files.",
     parameters: Type.Object({ items: Type.Array(editItem, { maxItems: 50 }) }),
     outputSchema: Type.Object({ edited: Type.Array(Type.String()) }),
-    async execute(_id, { items }, _signal, _update, ctx) {
-      const result = await createBatchTools(ctx.cwd).editMany(items);
+    async execute(_id, { items }, signal, _update, ctx) {
+      const result = await createBatchTools(ctx.cwd).editMany(items, signal);
       return { content: text(result), details: undefined, structuredContent: result };
     },
   });

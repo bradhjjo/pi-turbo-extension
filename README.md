@@ -7,7 +7,7 @@ Works with **any LLM provider** supported by Pi (Anthropic, OpenAI, Google, Olla
 ## Highlights
 
 - **4.9x faster warm script execution**: Pre-warmed single-use QuickJS WASM workers drop warm `code_exec` latency from **19.04 ms -> 3.86 ms** (and cold starts from ~103 ms).
-- **5x–7x faster workspace I/O**: Parallel directory traversal, literal/zero-split `grep` scanning with ReDoS worker isolation, cached path guard checks, and atomic in-memory rollback `editMany` (**11.85 ms -> 2.12 ms** for 24 files).
+- **5x–7x faster workspace I/O**: Limit-aware directory traversal, literal/zero-split `grep` scanning with ReDoS worker isolation, cached path guard checks, and atomic in-memory rollback `editMany` (**11.85 ms -> 2.12 ms** for 24 files).
 - **35%–52% faster end-to-end agent turns**: Real-world A/B tests against stock Pi show **1.55x–2.10x** wall-clock speedups and **10x–20x fewer tool calls** on multi-file inspection, aggregation, and conditional refactoring tasks.
 - **Zero-Trust by default**: Workspace-jailed `PathGuard` (blocks `.git`, `.env*`, `.ssh`, `.aws`, symlinks escaping root, Windows ADS), fail-closed `ShellGuard` (blocks file redirections, background `&`, command substitution), and DLP-gated `0600` spooling with guaranteed valid `<= 8 KiB` JSON output.
 
@@ -41,11 +41,13 @@ Or add it to your project or global Pi `settings.json`:
 
 | Tool | Purpose & Limits |
 | --- | --- |
-| `glob` | Parallel workspace file discovery (up to **500** results). Starts at the static directory prefix, skips `.git`/`node_modules`, and skips build directories (`dist`, `coverage`, `.next`, `build`, `out`) unless explicitly requested. |
+| `glob` | Sorted, limit-aware workspace file discovery (up to **500** results). Starts at the static directory prefix, skips `.git`/`node_modules`, and skips build directories (`dist`, `coverage`, `.next`, `build`, `out`) unless explicitly requested. |
 | `grep` | Fast text search across files `<= 1 MiB` (up to **200** deterministic `file`/`line` matches). Linear/literal patterns run in-process with zero-split scanning; potentially backtracking regexes are isolated in a `worker_threads` worker with a 1.5 s timeout. |
 | `readMany` | Concurrent UTF-8 reader for up to **200** files (concurrency 16). Supports 1-based `offset` and per-file `limit`. Blocked paths are reported in `refusedCalls` with `{ tool, reason }` without leaking raw paths. |
 | `editMany` | Atomic all-or-nothing batch editor for up to **50** files. Validates unique matches and duplicate paths in memory first, stages temp files in parallel, verifies `mtimeMs`/`size` before rename, and rolls back automatically on failure. Failed edits return DLP-masked closest-line hints or 1-based multi-match line numbers. |
 | `code_exec` | Single-turn workflow engine running inside a single-use **QuickJS WASM** worker (48 MiB heap, 32 KiB code cap, 50 capability calls, 60 s default / 120 s max timeout). |
+
+When batch tools are enabled, Turbo's `grep` **replaces Pi's built-in `grep`** under the same name. Its schema is `pattern`, optional `path`, `limit`, and JS regex `flags`, with structured `{ file, line, text }` matches instead of the built-in tool's filtering and context options. Turbo does **not** honor `.gitignore`; it uses its own directory and sensitive-path exclusions. Directory searches report guarded file symlinks by their workspace link path and do not descend into directory symlinks.
 
 ### `code_exec` Sandbox & Capabilities
 
@@ -68,6 +70,7 @@ const edits = files
   .filter((f) => f.content.includes("env=prod") && f.content.includes("legacy=true"))
   .map((f) => ({ path: f.path, oldText: "legacy=true", newText: "legacy=false" }));
 const { edited } = await editMany(edits);
+// Requires git in PI_TURBO_SHELL_ALLOW.
 const status = await $`git status -sb`.nothrow().text();
 return { count: edited.length, status: status.trim() };
 ```
@@ -110,7 +113,7 @@ Measured side-by-side on identical tasks with the same model (`gpt-6-luna`), com
 ### 3. Key Engineering Changes That Drove the Gains
 
 1. **Fixing LLM Retry Thrashing (55.62 s -> 8.07 s)**: Early A/B runs revealed a 485% regression on unhinted multi-file tasks because the model guessed `readMany()` returned an array instead of `{ files, refusedCalls }`, triggering 7 retries. Documenting exact capability signatures/return shapes, raising `readMany` from 100 -> 200 files, and adding a concise single-turn prompt rule eliminated retries and turned multi-turn pipelines into 1-shot `code_exec` calls.
-2. **Sub-4 ms Warm QuickJS Workers (19.04 ms -> 3.86 ms)**: Moved VM bridge/capability setup before the `ready` IPC signal, bypassed `acorn` AST parsing when scripts contain no `import` statements, switched IPC to V8 `serialization: "advanced"`, and replenished standby workers asynchronously via `setImmediate`.
+2. **Sub-4 ms Warm QuickJS Workers (19.04 ms -> 3.86 ms)**: Moved VM bridge/capability setup before the `ready` message and replenished standby workers asynchronously via `setImmediate`. The current implementation parses with Acorn and uses JSON lines over stdio so Bun-hosted Pi can communicate with the Node worker.
 3. **Eliminating Redundant Syscalls in Batch Tools**: Added short-TTL caches for `canonicalRoot` (5 s) and verified non-symlink directories (2 s), replaced per-file `.bak` disk writes in `editMany` with `mtimeMs`/`size` conflict checks + in-memory atomic rollback, and added zero-split literal/regex line scanning in `grep`.
 4. **Zero-Overhead DLP Fast Path**: Added a single `FAST_DLP_HINT` pre-filter so clean outputs bypass full multi-regex redaction, and skipped redundant `tool_result` re-serialization on already-formatted `code_exec` responses.
 
@@ -118,21 +121,22 @@ Measured side-by-side on identical tasks with the same model (`gpt-6-luna`), com
 
 ## Security Model & Guards
 
-- **PathGuard (`src/guards.ts`)**: Enforces workspace root containment across direct and symlink-resolved paths. Blocks `.git`, `.env*`, `.ssh`, `.aws`, `.kube`, `.docker`, `credentials`, `.npmrc`, `.pypirc`, `.netrc`, `*.tfstate*`, `*secret*`, `*.pem`, `*.key`, parent traversal (`..`), and Windows ADS (`:`). Allows read-only access to the user's own `pi-turbo-spool/out-*.log` files while blocking writes.
-- **ShellGuard (`src/guards.ts`)**: Strict allowlist of safe read-only/text commands, blocks command substitution, multiline scripts, background `&`, and file redirections (`>`, `>>`, `&>`, `<`) while preserving FD duplication (`2>&1`, `1>&2`, `>&2`). Fail-closed on Windows if POSIX Bash is unavailable.
-- **DLP & Spooling (`src/dlp-spool.ts`)**: Masks Google/AWS/GitHub/OpenAI keys, Bearer/JWT tokens, and PEM private keys with deterministic `[REDACTED:<RULE>:<hash8>]` tags **before** writing anything to disk. Outputs exceeding `8 KiB` are spooled to `os.tmpdir()/pi-turbo-spool/` (`0600`, max `1 MiB`, 1-hour expiry) and replaced with guaranteed valid `<= 8 KiB` JSON.
+- **PathGuard (`src/guards.ts`)**: Enforces workspace root containment across direct and symlink-resolved paths. Blocks `.git`, `.env*`, `.ssh`, `.aws`, `.kube`, `.docker`, `credentials`, `.npmrc`, `.pypirc`, `.netrc`, `*.tfstate*`, `secret`/`secrets` (including `secret.*`/`secrets.*`), `id_rsa`, `id_ecdsa`, `id_ed25519` (not their `.pub` files), `.git-credentials`, `.pgpass`, `*.pem`, `*.key`, parent traversal (`..`), and Windows ADS (`:`). Allows read-only access to the user's own `pi-turbo-spool/out-*.log` files while blocking writes.
+- **ShellGuard (`src/guards.ts`)**: Strict allowlist of safe read-only/text commands, blocks command substitution, multiline scripts, background `&`, and file redirections (`>`, `>>`, `&>`, `<`) while preserving FD duplication (`2>&1`, `1>&2`, `>&2`). Fail-closed on Windows if POSIX Bash is unavailable. `PI_TURBO_SHELL_ALLOW` opts trusted commands into unrestricted options while retaining shell token checks and checking path-like positional arguments. This is not an OS sandbox: an opted-in command can run programs or read/write files itself, so only enable commands you trust with the agent's OS permissions.
+- **DLP & Spooling (`src/dlp-spool.ts`)**: Masks Google/AWS/GitHub/OpenAI keys, Bearer/JWT tokens, and PEM private keys with deterministic `[REDACTED:<RULE>:<hash8>]` tags **before** writing anything to disk. Outputs exceeding `8 KiB` are spooled to `os.tmpdir()/pi-turbo-spool/` (`0600`, max `1 MiB`, 1-hour expiry) as sectioned text with long lines wrapped. The original tool response returns a bounded JSON preview and the spool path. Use Pi's `read` with line offsets to page through the spool without re-spooling.
 
 ---
 
 ## Configuration (Environment Variables)
 
-All features are enabled by default. Set any variable to `0` to disable:
+Feature toggles are enabled by default; set them to `0` to disable. The extra shell allowlist is empty by default.
 
 | Variable | Effect |
 | --- | --- |
 | `PI_TURBO_BATCH_TOOLS` | Register `glob`, `grep`, `readMany`, `editMany` |
 | `PI_TURBO_CODE_EXEC` | Register `code_exec` QuickJS sandbox |
 | `PI_TURBO_GUARD` | Enable `tool_call` PathGuard / ShellGuard hook |
+| `PI_TURBO_SHELL_ALLOW` | Comma-separated executable names, e.g. `npm,git` (default empty). Names must match `^[A-Za-z0-9._-]+$`. |
 | `PI_TURBO_DLP` | Enable `tool_result` DLP masking & spooling hook |
 | `PI_TURBO_PROMPT` | Inject concise active-tool speed directives via `before_agent_start` |
 | `PI_TURBO_WARM` | Pre-warm single-use standby workers (1 per workspace, max 2 LRU, 30 s TTL) |
@@ -143,6 +147,6 @@ All features are enabled by default. Set any variable to `0` to disable:
 
 ```sh
 npm run check   # tsc --noEmit (0 errors)
-npm test        # 5 Vitest suites, 84/84 tests passing
+npm test        # Run the Vitest suites
 npm run build   # esbuild bundle -> dist/index.js
 ```

@@ -3,7 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export class GuardError extends Error {}
 
-const sensitive = /^(?:\.git|\.env.*|\.ssh|\.aws|\.kube|\.docker|credentials|\.npmrc|\.pypirc|\.netrc)$|\.tfstate|secret|\.(?:pem|key)$/i;
+const sensitive = /^(?:\.git|\.git-credentials|\.env.*|\.ssh|\.aws|\.kube|\.docker|credentials|\.npmrc|\.pypirc|\.netrc|\.pgpass|id_rsa|id_ecdsa|id_ed25519)$|^secrets?(?:\.|$)|\.tfstate|\.(?:pem|key)$/i;
 
 function parts(path: string): string[] {
   return path.split(/[\\/]+/).filter(Boolean);
@@ -161,15 +161,16 @@ const shellCommands = new Map<string, RegExp>([
 export function guardShell(command: string, workspaceRoot = "."): void {
   if (typeof command !== "string" || !command.trim()) throw new GuardError("A shell command is required");
   const tokens = shellTokens(command);
+  const extraCommands = new Set((process.env.PI_TURBO_SHELL_ALLOW ?? "").split(",")
+    .map((name) => name.trim()).filter((name) => /^[A-Za-z0-9._-]+$/.test(name)));
   let executable = "";
   let operand = 0;
   let optionValue = false;
   let options = true;
-  let redirect = false;
   for (const token of tokens) {
     const { value, operator } = token;
     if (operator) {
-      if (!executable || redirect || optionValue || value === "&") throw new GuardError("Unsafe shell control operator");
+      if (!executable || optionValue || value === "&") throw new GuardError("Unsafe shell control operator");
       if (/^(?:&&|\|\||\||;)$/.test(value)) {
         executable = "";
         operand = 0;
@@ -179,14 +180,13 @@ export function guardShell(command: string, workspaceRoot = "."): void {
       }
       continue;
     }
-    if (redirect) {
-      guardPath(workspaceRoot, value);
-      redirect = false;
+    if (!executable) {
+      if (!shellCommands.has(value) && !extraCommands.has(value)) throw new GuardError("Shell command is blocked");
+      executable = value;
       continue;
     }
-    if (!executable) {
-      if (!shellCommands.has(value)) throw new GuardError("Shell command is blocked");
-      executable = value;
+    if (extraCommands.has(executable)) {
+      if (!value.startsWith("-") && (value.startsWith(".") || /[\\/]/.test(value))) guardPath(workspaceRoot, value);
       continue;
     }
     if (optionValue) {
@@ -210,7 +210,7 @@ export function guardShell(command: string, workspaceRoot = "."): void {
       operand++;
     }
   }
-  if (!executable || redirect || optionValue) throw new GuardError("Incomplete shell command");
+  if (!executable || optionValue) throw new GuardError("Incomplete shell command");
 }
 
 export function findPosixBash(): string {

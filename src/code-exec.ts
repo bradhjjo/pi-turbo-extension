@@ -1,8 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
+import type { Socket } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse } from "acorn";
@@ -26,7 +29,7 @@ type Capability = typeof CAPABILITIES[number];
 type Call = { kind: "call"; id: number; name: Capability; args: Json[] };
 type Reply = { kind: "reply"; id: number; value?: Json; error?: string };
 type WorkerRun = { kind: "run"; run: PreparedRun };
-type WorkerMessage = { kind: "ready" } | { kind: "boot_error"; error: string } | { kind: "done"; output: CodeExecOutput } | Call;
+type WorkerMessage = { kind: "ready" } | { kind: "done"; output: CodeExecOutput } | Call;
 
 const sandboxSetup = String.raw`
 ((bridge, log, names) => {
@@ -98,6 +101,7 @@ async function workerMain(
   config: { wasmPath: string; setup: string; capabilities: string[]; maxCalls: number },
   { QuickJS, EvalFlags }: typeof import("quickjs-wasi"),
   readFile: typeof import("node:fs/promises").readFile,
+  readLines: typeof createInterface,
 ) {
   let run: PreparedRun | undefined;
   const vm = await QuickJS.create({
@@ -122,14 +126,13 @@ async function workerMain(
   let stdout = "";
   let stderr = "";
   const append = (stream: string, chunk: string) => {
-    // Bound the capture above the disk spool limit while avoiding unbounded IPC.
+    // Bound the capture above the disk spool limit while avoiding unbounded output.
     const maxChars = 2 * 1024 * 1024;
     if (stream === "stdout") stdout += chunk.slice(0, Math.max(0, maxChars - stdout.length));
     else stderr += chunk.slice(0, Math.max(0, maxChars - stderr.length));
   };
-  process.stdout.write = ((value: string | Uint8Array) => { append("stdout", String(value)); return true; }) as typeof process.stdout.write;
-  process.stderr.write = ((value: string | Uint8Array) => { append("stderr", String(value)); return true; }) as typeof process.stderr.write;
-  const send = (message: WorkerMessage) => process.send?.(message);
+  const send = (message: WorkerMessage, flushed?: () => void) =>
+    process.stdout.write(JSON.stringify(message) + "\n", flushed);
   const bridge = vm.newFunction("turboBridge", (name, raw) => {
     if (calls >= config.maxCalls) throw new Error("Capability call limit exceeded");
     const id = ++calls;
@@ -163,11 +166,12 @@ async function workerMain(
       output = { error: error instanceof Error ? error.message : String(error) };
     }
     if (pending.size) await new Promise<void>((resolve) => { drained = resolve; });
-    send({ kind: "done", output: { stdout, stderr, ...output } });
-    setImmediate(() => process.exit(0));
+    send({ kind: "done", output: { stdout, stderr, ...output } }, () => process.exit(0));
   };
 
-  process.on("message", (message: WorkerRun | Reply) => {
+  const input = readLines({ input: process.stdin, crlfDelay: Infinity });
+  input.on("line", (line) => {
+    const message = JSON.parse(line) as WorkerRun | Reply;
     if (message.kind === "run" && !used) {
       used = true;
       void execute(message.run);
@@ -184,13 +188,12 @@ async function workerMain(
         }
         vm.executePendingJobs();
       } catch (error) {
-        send({ kind: "done", output: { stdout, stderr, error: String(error) } });
-        setImmediate(() => process.exit(0));
+        send({ kind: "done", output: { stdout, stderr, error: String(error) } }, () => process.exit(0));
       }
       if (!pending.size) drained?.();
     }
   });
-  process.once("disconnect", () => process.exit(0));
+  input.once("close", () => process.exit(0));
   send({ kind: "ready" });
 }
 
@@ -204,34 +207,47 @@ interface SyntaxNode {
   [key: string]: unknown;
 }
 
-const IMPORT_EXPORT_RE = /(?:^|;)\s*import\b|\bimport\s*\(/m;
+function moduleNodes(text: string, main: boolean): SyntaxNode[] {
+  const ast = parse(text, {
+    ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: main,
+  }) as unknown as SyntaxNode;
+  const modules: SyntaxNode[] = [];
+  const nodes = [ast];
+  while (nodes.length) {
+    const node = nodes.pop()!;
+    if (node.type.startsWith("Import") || node.type.startsWith("Export")) modules.push(node);
+    for (const child of Object.values(node)) {
+      for (const candidate of Array.isArray(child) ? child : [child]) {
+        if (candidate && typeof candidate === "object" && typeof candidate.type === "string") nodes.push(candidate);
+      }
+    }
+  }
+  return modules;
+}
+
+function wrapEntry(body: string, declarations = ""): string {
+  return `${declarations}\nconst __turboSerialize = JSON.stringify;
+export default __turboSerialize(await (async () => {\n${body}\n})(), (_key, value) =>
+  typeof value === "bigint" ? value.toString() : value) ?? "null";`;
+}
+
 async function prepareRun(root: string, code: string): Promise<PreparedRun> {
   const entry = "data:text/javascript,pi-turbo";
   const modules: Record<string, string> = Object.create(null);
-  if (!IMPORT_EXPORT_RE.test(code)) {
-    const source = `const __turboSerialize = JSON.stringify;
-export default __turboSerialize(await (async () => {
-${code}
-})(), (_key, value) =>
-  typeof value === "bigint" ? value.toString() : value) ?? "null";`;
-    return { root, entry, source, modules };
-  }
+  const entryNodes = moduleNodes(code, true);
+  if (!entryNodes.length) return { root, entry, source: wrapEntry(code), modules };
   let moduleBytes = 0;
   const { read } = createBatchTools(root);
   const seen = new Set<string>();
   const entryBase = pathToFileURL(join(root, ".pi-turbo-entry.mjs")).href;
   async function transform(text: string, base: string, main: boolean): Promise<string> {
-    const ast = parse(text, {
-      ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: main,
-    }) as unknown as SyntaxNode;
     const replacements: { start: number; end: number; value: string }[] = [];
-    const imports: SyntaxNode[] = [];
-    const nodes = [ast];
-    while (nodes.length) {
-      const node = nodes.pop()!;
-      if (node.type === "ImportDeclaration" && main) imports.push(node);
-      if (node.source?.type === "Literal" && typeof node.source.value === "string"
-        && (node.type.startsWith("Import") || node.type.startsWith("Export"))) {
+    const staticDeclarations: SyntaxNode[] = [];
+    for (const node of main ? entryNodes : moduleNodes(text, false)) {
+      if (main && (node.type === "ImportDeclaration" || node.type.startsWith("Export") && node.source)) {
+        staticDeclarations.push(node);
+      }
+      if (node.source?.type === "Literal" && typeof node.source.value === "string") {
         const specifier = node.source.value;
         if (!/^\.\.?\//.test(specifier) && !specifier.startsWith("file:")) {
           throw new Error("Only workspace ESM imports are supported");
@@ -253,12 +269,6 @@ ${code}
           modules[href] = await transform(source, href, false);
         }
       }
-      for (const child of Object.values(node)) {
-        const candidates = Array.isArray(child) ? child : [child];
-        for (const candidate of candidates) {
-          if (candidate && typeof candidate === "object" && typeof candidate.type === "string") nodes.push(candidate);
-        }
-      }
     }
     const render = (start: number, end: number) => {
       let at = start;
@@ -272,25 +282,25 @@ ${code}
     };
     replacements.sort((a, b) => a.start - b.start);
     if (!main) return render(0, text.length);
-    imports.sort((a, b) => a.start - b.start);
+    staticDeclarations.sort((a, b) => a.start - b.start);
     let at = 0;
     let body = "";
     const declarations = [];
-    for (const node of imports) {
+    for (const node of staticDeclarations) {
       body += render(at, node.start);
       declarations.push(render(node.start, node.end));
       at = node.end;
     }
     body += render(at, text.length);
-    return `${declarations.join("\n")}\nconst __turboSerialize = JSON.stringify;
-export default __turboSerialize(await (async () => {\n${body}\n})(), (_key, value) =>
-  typeof value === "bigint" ? value.toString() : value) ?? "null";`;
+    return wrapEntry(body, declarations.join("\n"));
   }
   return { root, entry, source: await transform(code, entryBase, true), modules };
 }
 
 interface Worker {
-  child: ChildProcess;
+  child: ChildProcessWithoutNullStreams;
+  messages: EventEmitter<{ message: [WorkerMessage] }>;
+  failure: () => Error;
   readyPromise: Promise<void>;
   expiry?: NodeJS.Timeout;
 }
@@ -305,15 +315,18 @@ function installExitHook(): void {
   process.once("exit", disposeWarmWorkers);
 }
 
-function unref(worker: Worker): void {
-  worker.child.unref();
-  worker.child.channel?.unref?.();
+function setReferenced(worker: Worker, referenced: boolean): void {
+  const method = referenced ? "ref" : "unref";
+  worker.child[method]();
+  for (const pipe of [worker.child.stdin, worker.child.stdout, worker.child.stderr]) {
+    (pipe as Socket)[method]?.();
+  }
 }
 
 function stopWorker(worker: Worker, force = false): void {
   clearTimeout(worker.expiry);
   worker.child.kill(force ? "SIGKILL" : undefined);
-  unref(worker);
+  setReferenced(worker, false);
 }
 
 function createWorker(): Worker {
@@ -326,28 +339,47 @@ function createWorker(): Worker {
   const moduleUrl = pathToFileURL(require.resolve("quickjs-wasi")).href;
   const script = `import * as quickjs from ${JSON.stringify(moduleUrl)};
 import { readFile } from "node:fs/promises";
-(${workerMain.toString()})(${JSON.stringify(config)}, quickjs, readFile).catch(error =>
-  process.send({ kind: "boot_error", error: String(error) }, () => process.exit(1)));`;
-  // Standalone Bun builds report the Pi executable as execPath.
+import { createInterface } from "node:readline";
+await (${workerMain.toString()})(${JSON.stringify(config)}, quickjs, readFile, createInterface);`;
+  // Standalone Bun reports the Pi binary as execPath. Use a portable protocol
+  // instead of relying on compatible advanced IPC framing between Bun and Node.
   const embeddedBun = Boolean(process.versions.bun);
   const child = spawn(embeddedBun ? "node" : process.execPath, ["--input-type=module", "--eval", script], {
-    cwd: tmpdir(), stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
-    serialization: "advanced",
+    cwd: tmpdir(), stdio: "pipe", windowsHide: true,
     env: {
       ...(embeddedBun ? { PATH: process.env.PATH } : {}),
       SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,
     },
   });
+  const messages = new EventEmitter<{ message: [WorkerMessage] }>();
+  let stderr = Buffer.alloc(0);
+  let childError: Error | undefined;
+  let closeCode: number | null = null;
+  let closeSignal: NodeJS.Signals | null = null;
+  let ready = false;
+  const failure = () => new Error(`${ready ? "Worker exited unexpectedly" : "Worker exited before readiness"}`
+    + ` (code=${closeCode ?? "none"}, signal=${closeSignal ?? "none"})`
+    + (childError ? `: ${childError.message}` : "") + (stderr.length ? `; stderr: ${stderr.toString().trim()}` : ""));
+  child.on("error", (error) => { childError ??= error; });
+  child.stdin.on("error", (error) => { childError ??= error; });
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (stderr.length < 4096) stderr = Buffer.concat([stderr, chunk.subarray(0, 4096 - stderr.length)]);
+  });
   const readyPromise = new Promise<void>((resolve, reject) => {
-    child.once("message", (message: WorkerMessage) => {
-      if (message.kind === "ready") resolve();
-      else reject(new Error(message.kind === "boot_error" ? message.error : "Invalid worker startup message"));
+    messages.once("message", (message) => {
+      if (message.kind === "ready") { ready = true; resolve(); }
     });
-    child.once("error", reject);
-    child.once("exit", () => reject(new Error("Worker exited before readiness")));
+    // close fires after stderr drains, unlike exit.
+    child.once("close", (code, signal) => { closeCode = code; closeSignal = signal; reject(failure()); });
+  });
+  createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+    let message: WorkerMessage;
+    try { message = JSON.parse(line) as WorkerMessage; }
+    catch { return; }
+    if (message && typeof message === "object") messages.emit("message", message);
   });
   void readyPromise.catch(() => {});
-  return { child, readyPromise };
+  return { child, messages, readyPromise, failure };
 }
 
 export function prewarmWorker(workspaceRoot: string): Promise<void> {
@@ -370,8 +402,8 @@ export function prewarmWorker(workspaceRoot: string): Promise<void> {
   };
   worker.expiry = setTimeout(evict, STANDBY_TTL);
   worker.expiry.unref();
-  worker.child.once("exit", evict);
-  unref(worker);
+  worker.child.once("close", evict);
+  setReferenced(worker, false);
   if (standby.size > 2) {
     const [oldRoot, oldWorker] = standby.entries().next().value!;
     standby.delete(oldRoot);
@@ -427,9 +459,9 @@ function capabilities(root: string, signal: AbortSignal) {
   return {
     read: tools.read,
     readMany: tools.readMany,
-    write: tools.write,
-    edit: tools.edit,
-    editMany: (items: EditItem[]) => tools.editMany(items),
+    write: (path: string, content: string) => tools.write(path, content, signal),
+    edit: (path: string, oldText: string, newText: string) => tools.edit(path, oldText, newText, signal),
+    editMany: (items: EditItem[]) => tools.editMany(items, signal),
     glob: (pattern: string, opts?: Parameters<typeof tools.glob>[1]) => tools.glob(pattern, opts),
     grep: tools.grep,
     bash: async (command: string, opts?: { timeoutSec?: number }) => {
@@ -470,8 +502,7 @@ export async function runCodeExec(workspaceRoot: string, code: string, options: 
   // Replenish next standby asynchronously so consecutive code_exec calls stay warm.
   setImmediate(() => void prewarmWorker(root).catch(() => {}));
   const mode = warm ? "warm" : "cold";
-  worker.child.ref();
-  worker.child.channel?.ref?.();
+  setReferenced(worker, true);
   const controller = new AbortController();
   const methods = capabilities(root, controller.signal);
   const timeout = Number.isFinite(options.timeoutSec) ? Math.min(MAX_TIMEOUT_SEC, Math.max(0.001, options.timeoutSec!)) : DEFAULT_TIMEOUT_SEC;
@@ -484,12 +515,12 @@ export async function runCodeExec(workspaceRoot: string, code: string, options: 
       clearTimeout(timer);
       running.delete(cancel);
       options.signal?.removeEventListener("abort", abort);
-      worker.child.removeListener("message", handle);
+      worker.messages.removeListener("message", handle);
+      controller.abort();
       if (stop) {
-        controller.abort();
         stopWorker(worker);
       } else {
-        unref(worker);
+        setReferenced(worker, false);
       }
       resolve({ ...output, worker: mode });
       if (!stop && process.env.PI_TURBO_WARM !== "0") {
@@ -505,7 +536,9 @@ export async function runCodeExec(workspaceRoot: string, code: string, options: 
         finish(message.output, false);
       } else if (message.kind === "call") {
         const reply = (value: Omit<Reply, "kind" | "id">) => {
-          if (!settled && worker.child.connected) worker.child.send({ kind: "reply", id: message.id, ...value }, () => {});
+          if (!settled && worker.child.stdin.writable) {
+            worker.child.stdin.write(JSON.stringify({ kind: "reply", id: message.id, ...value }) + "\n");
+          }
         };
         if (++calls > MAX_CAPABILITY_CALLS || !Object.hasOwn(methods, message.name) || !Array.isArray(message.args)) {
           reply({ error: "Capability not available or call limit exceeded" });
@@ -523,15 +556,14 @@ export async function runCodeExec(workspaceRoot: string, code: string, options: 
     const epoch = warmEpoch;
     const timer = setTimeout(() => finish(failure("Execution timed out"), true), timeout * 1000);
     running.add(cancel);
-    worker.child.on("message", handle);
-    worker.child.once("error", (error) => finish(failure(error), true));
-    worker.child.once("exit", () => finish(failure("Worker exited unexpectedly"), true));
+    worker.messages.on("message", handle);
+    worker.child.once("close", () => finish(failure(worker.failure()), true));
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
     void worker.readyPromise.then(() => {
-      if (!settled) worker.child.send({ kind: "run", run: prepared }, (error) => {
-        if (error) finish(failure(error), true);
-      });
+      if (!settled && worker.child.stdin.writable) {
+        worker.child.stdin.write(JSON.stringify({ kind: "run", run: prepared }) + "\n");
+      }
     }, (error) => finish(failure(error), true));
   });
 }

@@ -1,9 +1,19 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createBatchTools, isSafeLinearRegex } from "../src/batch-tools.js";
 
 const workerStarted = vi.hoisted(() => vi.fn());
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...original, writeFile: vi.fn(original.writeFile), readdir: vi.fn(original.readdir) };
+});
+
+function gate() {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => { release = resolve; });
+  return { ready, release };
+}
 vi.mock("node:worker_threads", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:worker_threads")>();
   return {
@@ -25,7 +35,11 @@ beforeEach(async () => {
   root = await mkdtemp(join(process.cwd(), ".tmp", "batch-"));
   tools = createBatchTools(root);
 });
-afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  vi.mocked(writeFile).mockReset();
+  vi.mocked(readdir).mockClear();
+  await rm(root, { recursive: true, force: true });
+});
 
 async function files(folder: string, count: number, content = "match match\nmatch\n") {
   await mkdir(join(root, folder), { recursive: true });
@@ -109,6 +123,18 @@ it("hard-clamps grep matches at 200", async () => {
   expect(await tools.grep("match", { limit: 900 })).toHaveLength(200);
 });
 
+it("walks in full-path lexical order and stops before later subtrees", async () => {
+  await files("a", 1);
+  await files("z", 1);
+  await writeFile(join(root, "a.txt"), "match\n");
+  const reads = vi.mocked(readdir);
+  expect(await tools.glob("**/*.txt", { limit: 2 })).toEqual(["a.txt", "a/000.txt"]);
+  expect(reads.mock.calls.map(([path]) => path)).toEqual([root, join(root, "a")]);
+  reads.mockClear();
+  expect(await tools.grep("match", { limit: 1 })).toEqual([{ file: "a.txt", line: 1, text: "match" }]);
+  expect(reads.mock.calls.map(([path]) => path)).toEqual([root]);
+});
+
 it("reads 40 files in order and reports refusals without the original paths", async () => {
   const names = await files("src", 40);
   const result = await tools.readMany([...names, ".env.local", "../outside", "missing.txt"], { offset: 2, limit: 1 });
@@ -128,6 +154,90 @@ it("leaves the whole batch untouched on dry-run failure and rejects normalized d
   await expect(tools.editMany([item, { ...item, path: "./" + a }])).rejects.toThrow("Duplicate");
   await expect(tools.editMany([item, { ...item, path: b }])).resolves.toEqual({ edited: [a, b] });
   expect(await readFile(join(root, a), "utf8")).toBe("changed\n");
+});
+
+it("drains staging after a read-only directory fails and leaves no temp files", async () => {
+  const [denied] = await files("locked", 1, "original");
+  const others = await files("src", 40, "original");
+  const locked = join(root, "locked");
+  const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const held = gate();
+  const attempts: string[] = [];
+  // chmod cannot deny writes under root or on Windows; inject the matching error there.
+  const simulate = process.platform === "win32" || process.getuid?.() === 0;
+  vi.mocked(writeFile).mockImplementation(async (path, ...args) => {
+    const file = String(path);
+    if (!basename(file).startsWith(".pi-turbo-")) return original.writeFile(path, ...args);
+    attempts.push(file);
+    if (dirname(file) === locked) {
+      try {
+        if (simulate) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+        await original.writeFile(path, ...args);
+      } finally {
+        setImmediate(held.release);
+      }
+    } else {
+      await held.ready;
+      await original.writeFile(path, ...args);
+    }
+  });
+  if (!simulate) await chmod(locked, 0o555);
+  try {
+    const paths = [denied, ...others];
+    await expect(tools.editMany(paths.map((path) => ({ path, oldText: "original", newText: "edited" }))))
+      .rejects.toMatchObject({ code: "EACCES" });
+    expect(attempts.length).toBe(16);
+    for (const dir of [locked, join(root, "src")]) {
+      expect((await readdir(dir)).filter((name) => name.startsWith(".pi-turbo-"))).toEqual([]);
+    }
+    expect(await Promise.all(paths.map((path) => readFile(join(root, path), "utf8")))).toEqual(paths.map(() => "original"));
+  } finally {
+    held.release();
+    if (!simulate) await chmod(locked, 0o755);
+  }
+});
+
+it("aborts queued writes, edits and batch edits before they touch files", async () => {
+  const [file] = await files("src", 1, "original");
+  const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const entered = gate();
+  const held = gate();
+  vi.mocked(writeFile).mockImplementationOnce(async (path, ...args) => {
+    entered.release();
+    await held.ready;
+    await original.writeFile(path, ...args);
+  });
+  const active = tools.write("first.txt", "first");
+  await entered.ready;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const queued = Promise.allSettled([
+    tools.write(file, "changed", signal),
+    tools.edit(file, "original", "changed", signal),
+    tools.editMany([{ path: file, oldText: "original", newText: "changed" }], signal),
+  ]);
+  controller.abort();
+  held.release();
+  await active;
+  expect(await queued).toEqual(Array(3).fill({ status: "rejected", reason: signal.reason }));
+  expect(await readFile(join(root, file), "utf8")).toBe("original");
+});
+
+it("checks for abort after staging and before renaming", async () => {
+  const [file] = await files("src", 1, "original");
+  const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  for (const write of [(signal: AbortSignal) => tools.write(file, "changed", signal),
+    (signal: AbortSignal) => tools.edit(file, "original", "changed", signal)]) {
+    const controller = new AbortController();
+    vi.mocked(writeFile).mockImplementationOnce(async (path, ...args) => {
+      await original.writeFile(path, ...args);
+      controller.abort();
+    });
+    await expect(write(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(controller.signal.aborted).toBe(true);
+    expect(await readFile(join(root, file), "utf8")).toBe("original");
+    expect(await readdir(join(root, "src"))).toEqual([basename(file)]);
+  }
 });
 
 it("masks nearby lines and identifies up to five 1-based match lines", async () => {

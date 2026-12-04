@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { createBatchTools, editDiagnostic } from "./batch-tools.js";
 import { disposeWarmWorkers, prewarmWorker } from "./code-exec.js";
-import { FAST_DLP_HINT, INLINE_BYTES, redactJson, runDlpRedaction, getSpoolDir, spoolRedactedOutput, utf8Prefix, type Json } from "./dlp-spool.js";
+import { FAST_DLP_HINT, INLINE_BYTES, redactJson, runDlpRedaction, getSpoolDir, spoolSections, utf8Prefix, type Json } from "./dlp-spool.js";
 import { findPosixBash, guardPath, guardShell, GuardError, isAllowedSpoolRead } from "./guards.js";
 
 function guardedPiPath(cwd: string, path: unknown, read: boolean): string {
@@ -129,6 +129,10 @@ export function registerHooks(pi: ExtensionAPI): void {
         structuredContent = cleaned;
       }
     }
+    if (event.toolName === "read" && typeof event.input.path === "string"
+      && isAllowedSpoolRead(event.input.path, getSpoolDir())) {
+      return changed ? { content, details, structuredContent } : undefined;
+    }
     const text = textBlocks.join("\n");
     const largest = Math.max(
       Buffer.byteLength(text), rawTextBytes,
@@ -138,7 +142,7 @@ export function registerHooks(pi: ExtensionAPI): void {
     if (largest > INLINE_BYTES) {
       let spoolPath: string | undefined;
       try {
-        spoolPath = spoolRedactedOutput(JSON.stringify({ text, details: cleanDetails, structuredContent }));
+        spoolPath = spoolSections({ text, details: cleanDetails, structuredContent });
       } catch { /* return a bounded redacted preview even when spooling fails */ }
       const summary = { truncated: true, ...(spoolPath ? { spoolPath } : {}), preview: utf8Prefix(text, 1000) };
       return {

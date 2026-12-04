@@ -50,12 +50,22 @@ it.each(["한글🙂", "\u0001\u0002", '\\"\\n'])("always emits bounded parseabl
   expect(Buffer.byteLength(json)).toBeLessThanOrEqual(INLINE_BYTES);
   const parsed = JSON.parse(json);
   expect(parsed.truncated).toBe(true);
-  const saved = JSON.parse(readFileSync(parsed.spoolPath, "utf8"));
-  expect(saved.stdout).toContain(" OUT ");
-  expect(saved.stderr).toContain(" ERR ");
-  expect(saved.result).toMatchObject({ large });
-  expect(saved.result.pem).toMatch(/^\[REDACTED:/);
+  const saved = readFileSync(parsed.spoolPath, "utf8");
+  expect(saved).toMatch(/^=== stdout ===\n\[REDACTED:GOOGLE_API_KEY:[a-f0-9]+\] OUT /);
+  expect(saved).toMatch(/\n=== stderr ===\n\[REDACTED:AWS_ACCESS_KEY:[a-f0-9]+\] ERR /);
+  expect(saved).toContain('\n=== result ===\n{\n  "pem": "[REDACTED:');
+  expect(saved).not.toContain(key);
   expect(json).not.toContain(key);
+});
+
+it("keeps original text lines and wraps oversized UTF-8 lines for paginated reads", () => {
+  const first = 'first "quoted" line\nsecond line\n';
+  const long = "한글🙂".repeat(8_000);
+  const { spoolPath } = JSON.parse(formatCodeExecOutput({ stdout: first + long, stderr: "" }));
+  const saved = readFileSync(spoolPath, "utf8");
+  expect(saved.startsWith(`=== stdout ===\n${first}`)).toBe(true);
+  expect(saved.split("\n\n=== stderr ===")[0].slice(`=== stdout ===\n${first}`.length).replaceAll("\n", "")).toBe(long);
+  expect(saved.split("\n").every((line) => Buffer.byteLength(line) <= 16 * 1024)).toBe(true);
 });
 
 it("masks short structured output without writing a spool", () => {

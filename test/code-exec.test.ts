@@ -1,8 +1,20 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { disposeWarmWorkers, prewarmWorker, runCodeExec } from "../src/code-exec.js";
+import { createBatchTools } from "../src/batch-tools.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...original, open: vi.fn(original.open), writeFile: vi.fn(original.writeFile) };
+});
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  return { ...original, spawn: vi.fn(original.spawn) };
+});
 
 let root: string;
 beforeEach(async () => {
@@ -13,6 +25,9 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   disposeWarmWorkers();
+  vi.mocked(spawn).mockReset();
+  vi.mocked(open).mockReset();
+  vi.mocked(writeFile).mockReset();
   vi.unstubAllEnvs();
   await rm(root, { recursive: true, force: true });
 });
@@ -133,6 +148,30 @@ it("executes same-line static and nested relative workspace ESM imports", async 
   expect(await runCodeExec(root, "import fs from 'node:fs'; return fs;")).toMatchObject({ error: expect.stringContaining("workspace") });
 });
 
+it("transforms commented dynamic imports and source-bearing re-exports from the AST", async () => {
+  await writeFile(join(root, "dep.mjs"), "export const value = 42;");
+  expect(await runCodeExec(root, 'return (await import /* comment */ ("./dep.mjs")).value;'))
+    .toMatchObject({ result: 42 });
+  expect(await runCodeExec(root, 'export { value } from "./dep.mjs"; return 42;'))
+    .toMatchObject({ result: 42 });
+  expect(await runCodeExec(root, 'return import /* comment */ ("node:fs");'))
+    .toMatchObject({ error: expect.stringContaining("Only workspace ESM imports") });
+});
+
+it.each([false, true])("includes bounded stderr and exit status when the worker dies (ready=%s)", async (ready) => {
+  const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+  vi.mocked(spawn).mockImplementationOnce((command, _args, options) => actual.spawn(command, ["-e", `
+    if (${ready}) process.stdout.write(JSON.stringify({ kind: "ready" }) + "\\n");
+    process.stderr.write("worker diagnostic " + "x".repeat(5000) + " dropped tail", () => process.exit(23));
+  `], options));
+  const output = await runCodeExec(root, "return 42");
+  expect(output.error).toContain(ready ? "Worker exited unexpectedly" : "Worker exited before readiness");
+  expect(output.error).toContain("code=23, signal=none");
+  expect(output.error).toContain("stderr: worker diagnostic");
+  expect(output.error).not.toContain("dropped tail");
+  expect(output.error!.length).toBeLessThan(4200);
+});
+
 it("enforces byte and capability limits, and guards workspace paths", async () => {
   expect(await runCodeExec(root, "한".repeat(12_000))).toMatchObject({ error: expect.stringContaining("32768") });
   expect(await runCodeExec(root, "return (await glob('**/*', { internalMaxOverride: 900 })).length;"))
@@ -140,6 +179,42 @@ it("enforces byte and capability limits, and guards workspace paths", async () =
   expect(await runCodeExec(root, "return await read('.env');")).toMatchObject({ error: expect.stringContaining("Sensitive") });
   expect(await runCodeExec(root, "return (await Promise.allSettled(Array.from({ length: 51 }, () => glob('*')))).filter(x => x.status === 'rejected').length;"))
     .toMatchObject({ result: 1 });
+});
+
+it("cancels all code_exec mutations queued behind a workspace write", async () => {
+  const paths = ["write.txt", "edit.txt", "batch.txt"];
+  await Promise.all(paths.map((path) => writeFile(join(root, path), "original")));
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  let unblock!: () => void;
+  const held = new Promise<void>((resolve) => { unblock = resolve; });
+  vi.mocked(writeFile).mockImplementationOnce(async (path, ...args) => {
+    await held;
+    await actual.writeFile(path, ...args);
+  });
+  const tools = createBatchTools(root);
+  const holding = tools.write("holding.txt", "hold");
+  const controller = new AbortController();
+  // This read reaches the host only after the three mutation calls are queued.
+  vi.mocked(open).mockImplementationOnce(async (path, ...args) => {
+    controller.abort(new Error("cancel queued writes"));
+    return actual.open(path, ...args);
+  });
+  try {
+    expect(await runCodeExec(root, `
+      const queued = Promise.allSettled([
+        write("write.txt", "changed"),
+        edit("edit.txt", "original", "changed"),
+        editMany([{ path: "batch.txt", oldText: "original", newText: "changed" }]),
+      ]);
+      await read("write.txt");
+      return await queued;
+    `, { signal: controller.signal, timeoutSec: 3 })).toMatchObject({ error: "cancel queued writes" });
+  } finally {
+    unblock();
+    await holding;
+    await tools.write("barrier.txt", "drained");
+  }
+  expect(await Promise.all(paths.map((path) => readFile(join(root, path), "utf8")))).toEqual(Array(3).fill("original"));
 });
 
 it("terminates timed-out and explicitly disposed workers", async () => {

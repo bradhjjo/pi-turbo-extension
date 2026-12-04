@@ -34,8 +34,37 @@ export function utf8Prefix(text: string, bytes: number): string {
   return buffer.subarray(0, bytes).toString();
 }
 
+// Native read is capped at 50 KiB per response and needs at least one
+// complete line to offer an offset for the next page. Wrap only long lines.
+function spoolText(text: string): string {
+  const lineBytes = 16 * 1024;
+  const bytes = Buffer.from(utf8Prefix(runDlpRedaction(text), SPOOL_BYTES));
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < bytes.length) {
+    let end = Math.min(start + lineBytes, bytes.length);
+    const newline = bytes.subarray(start, end).indexOf(0x0a);
+    if (newline !== -1) {
+      const next = start + newline + 1;
+      chunks.push(bytes.toString("utf8", start, next));
+      start = next;
+    } else {
+      while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+      chunks.push(bytes.toString("utf8", start, end));
+      if (end < bytes.length && bytes[end] !== 0x0a) chunks.push("\n");
+      start = end;
+    }
+  }
+  return utf8Prefix(chunks.join(""), SPOOL_BYTES);
+}
+
+export function spoolSections(sections: Record<string, unknown>): string {
+  return spoolRedactedOutput(Object.entries(sections).filter(([, value]) => value !== undefined)
+    .map(([name, value]) => `=== ${name} ===\n${typeof value === "string" ? value : JSON.stringify(value, null, 2)}`)
+    .join("\n\n"));
+}
+
 export function spoolRedactedOutput(text: string): string {
-  const redacted = runDlpRedaction(text);
   const directory = getSpoolDir();
   try { mkdirSync(directory, { mode: 0o700 }); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -58,7 +87,7 @@ export function spoolRedactedOutput(text: string): string {
   const path = join(directory, `out-${now}-${randomBytes(12).toString("hex")}.log`);
   const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
   try {
-    writeFileSync(fd, utf8Prefix(redacted, SPOOL_BYTES));
+    writeFileSync(fd, spoolText(text));
   } finally {
     closeSync(fd);
   }
@@ -94,7 +123,7 @@ export function formatCodeExecOutput(output: CodeExecOutput): string {
   const full = JSON.stringify(redacted);
   if (Buffer.byteLength(full) <= INLINE_BYTES && Buffer.byteLength(JSON.stringify(output)) <= INLINE_BYTES) return full;
   let spoolPath: string | undefined;
-  try { spoolPath = spoolRedactedOutput(full); } catch { /* a redacted preview is still safe */ }
+  try { spoolPath = spoolSections(redacted); } catch { /* a redacted preview is still safe */ }
   for (const bytes of [2000, 1000, 500, 125, 0]) {
     const preview = JSON.stringify({
       truncated: true, spoolPath, worker: redacted.worker,
