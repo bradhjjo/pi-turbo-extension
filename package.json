@@ -1,18 +1,21 @@
 {
   "name": "pi-turbo-extension",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "main": "./dist/index.js",
   "files": [
+    "src",
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "package.json"
   ],
   "engines": {
     "node": ">=22.19.0"
   },
   "pi": {
     "extensions": [
-      "./dist/index.js"
+      "./src/index.ts"
     ]
   },
   "scripts": {
@@ -35,5 +38,16 @@
     "esbuild": "^0.27.0",
     "typescript": "^5.9.3",
     "vitest": "^4.0.0"
-  }
+  },
+  "description": "High-speed batch file tools, single-use QuickJS WASM code_exec sandbox, and Zero-Trust security/DLP hooks for Pi Coding Agent",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-coding-agent",
+    "extensions",
+    "codemode",
+    "quickjs",
+    "dlp"
+  ]
 }

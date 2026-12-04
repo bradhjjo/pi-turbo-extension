@@ -15,25 +15,34 @@ Works with **any LLM provider** supported by Pi (Anthropic, OpenAI, Google, Olla
 
 ## Installation & Quick Start
 
-```sh
+### Recommended: Install & Auto-Update via Pi Package Manager
+
+`sh
+# Track latest main branch
+pi install git:github.com/bradhjjo/pi-turbo-extension
+
+# Or pin to a specific release tag
+pi install git:github.com/bradhjjo/pi-turbo-extension@v0.2.1
+
+# Update installed extensions later
+pi update
+`
+
+Pi clones the repository into `~/.pi/agent/git/github.com/bradhjjo/pi-turbo-extension`, installs runtime dependencies automatically, and loads `./src/index.ts` directly.
+
+### Local Development / Manual Load
+
+`sh
 git clone https://github.com/bradhjjo/pi-turbo-extension.git
 cd pi-turbo-extension
 npm install
 npm run check && npm test && npm run build
 
-# Load directly in Pi
-pi -e "$PWD/dist/index.js"
-```
+# Load directly in Pi (TypeScript entry or bundled JS)
+pi -e "$PWD/src/index.ts"
+`
 
-Or add it to your project or global Pi `settings.json`:
-
-```json
-{
-  "extensions": ["/path/to/pi-turbo-extension/dist/index.js"]
-}
-```
-
-> **Packaging note**: `quickjs-wasi` loads its `.wasm` binary at runtime, so keep `node_modules/` alongside `dist/index.js` when loading the extension.
+> **Packaging note**: `quickjs-wasi` loads its `.wasm` binary at runtime, so keep `node_modules/` alongside the package when loading locally.
 
 ---
 
