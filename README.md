@@ -9,7 +9,7 @@ Works with **any LLM provider** supported by Pi (Anthropic, OpenAI, Google, Olla
 - **2.23x faster across 50-loop live A/B benchmarks**: Over 50 distinct multi-file tasks across 10 workload categories, Pi Turbo reduced total wall-clock time from **756.7 s -> 339.5 s (-55.1%)**, winning **9 of 10 categories** in the final evaluation round (`L41–L50`).
 - **4.9x faster warm script execution**: Pre-warmed single-use QuickJS WASM workers drop warm `code_exec` latency from **19.04 ms -> 3.86 ms** (cold starts ~80–103 ms) with zero cross-run state leakage.
 - **Host-accelerated `code_exec` workflows**: Glob-direct `readMany(glob, { json: true })` (auto-chunking up to 2,000 files), callback-based `editMany(glob, (content, path) => next)` atomic transforms, and single-pass host `grep(pat, { stats: true })` with `filesByToken`.
-- **Zero-Trust by default**: Workspace-jailed `PathGuard` (blocks `.git`, `.env*`, `.ssh`, `.aws`, symlinks escaping root, Windows ADS), fail-closed `ShellGuard` (blocks file redirections, background `&`, command substitution), and DLP-gated `0600` spooling with guaranteed valid `<= 8 KiB` JSON output.
+- **Guarded file tools and code execution**: Workspace-jailed `PathGuard` for file tools, a fail-closed `ShellGuard` for `code_exec`, and DLP-gated `0600` spooling with guaranteed valid `<= 8 KiB` JSON output.
 
 ---
 
@@ -135,7 +135,7 @@ Measured side-by-side across 50 unique tasks (10 workload categories x 5 rounds,
 ## Security Model & Guards
 
 - **PathGuard (`src/guards.ts`)**: Enforces workspace root containment across direct and symlink-resolved paths. Blocks `.git`, `.env*`, `.ssh`, `.aws`, `.kube`, `.docker`, `credentials`, `.npmrc`, `.pypirc`, `.netrc`, `*.tfstate*`, `*secret*`, `*.pem`, `*.key`, parent traversal (`..`), and Windows ADS (`:`). Allows read-only access to the user's own `pi-turbo-spool/out-*.log` files while blocking writes.
-- **ShellGuard (`src/guards.ts`)**: Allows read-only text commands, `git status` with common status flags, and `printenv` with explicit names from `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `JAVA_HOME`, and `GRADLE_USER_HOME`. Blocks command substitution, multiline scripts, background `&`, and file redirections (`>`, `>>`, `&>`, `<`) while preserving FD duplication (`2>&1`, `1>&2`, `>&2`). Fail-closed on Windows if POSIX Bash is unavailable.
+- **ShellGuard (`src/guards.ts`)**: Applies to `code_exec` shell capabilities. Allows read-only text commands, `git status` with common status flags, and `printenv` with explicit names from `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `JAVA_HOME`, and `GRADLE_USER_HOME`. Blocks command substitution, multiline scripts, background `&`, and file redirections (`>`, `>>`, `&>`, `<`) while preserving FD duplication (`2>&1`, `1>&2`, `>&2`). Fail-closed on Windows if POSIX Bash is unavailable. Pi handles its own `bash` and `powershell` commands directly.
 - **DLP & Spooling (`src/dlp-spool.ts`)**: Masks Google/AWS/GitHub/OpenAI keys, Bearer/JWT tokens, and PEM private keys with deterministic `[REDACTED:<RULE>:<hash8>]` tags **before** writing anything to disk. Outputs exceeding `8 KiB` are spooled to `os.tmpdir()/pi-turbo-spool/` (`0600`, max `1 MiB`, 1-hour expiry) and replaced with guaranteed valid `<= 8 KiB` JSON.
 
 ---
@@ -148,8 +148,8 @@ All feature toggles are enabled by default. Set a feature toggle to `0` to disab
 | --- | --- |
 | `PI_TURBO_BATCH_TOOLS` | Register `glob`, `grep`, `readMany`, `editMany` |
 | `PI_TURBO_CODE_EXEC` | Register `code_exec` QuickJS sandbox |
-| `PI_TURBO_GUARD` | Enable `tool_call` PathGuard / ShellGuard hook |
-| `PI_TURBO_SHELL_ALLOW` | Comma-separated executable names to trust with their own options and operands, such as `npm,gradle`. Applies to both the `bash` hook and `code_exec`. |
+| `PI_TURBO_GUARD` | Enable the `tool_call` PathGuard hook for file tools |
+| `PI_TURBO_SHELL_ALLOW` | Comma-separated executable names to trust in `code_exec`, such as `npm,gradle`. Exempts them from the default option and operand rules for that command. |
 | `PI_TURBO_DLP` | Enable `tool_result` DLP masking & spooling hook |
 | `PI_TURBO_PROMPT` | Inject concise active-tool speed directives via `before_agent_start` |
 | `PI_TURBO_WARM` | Pre-warm single-use standby workers (1 per workspace, max 2 LRU, 30 s TTL) |

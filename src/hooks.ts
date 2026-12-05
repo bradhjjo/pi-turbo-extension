@@ -4,7 +4,7 @@ import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agen
 import { createBatchTools, editDiagnostic } from "./batch-tools.js";
 import { disposeWarmWorkers, prewarmWorker } from "./code-exec.js";
 import { FAST_DLP_HINT, INLINE_BYTES, redactJson, runDlpRedaction, getSpoolDir, spoolSections, utf8Prefix, type Json } from "./dlp-spool.js";
-import { findPosixBash, guardPath, guardShell, GuardError, isAllowedSpoolRead } from "./guards.js";
+import { guardPath, GuardError, isAllowedSpoolRead } from "./guards.js";
 
 function guardedPiPath(cwd: string, path: unknown, read: boolean): string {
   if (typeof path !== "string") throw new GuardError("A workspace path is required");
@@ -32,11 +32,6 @@ function guardedPiPath(cwd: string, path: unknown, read: boolean): string {
 function enforceToolCall(event: ToolCallEvent, cwd: string): void {
   const { toolName } = event;
   const input = event.input as Record<string, unknown>;
-  if (toolName === "powershell") throw new GuardError("A guarded POSIX shell is required");
-  if (toolName === "bash") {
-    if (process.platform === "win32") findPosixBash();
-    input.command = guardShell(input.command as string, cwd);
-  }
   if (["read", "write", "edit", "find", "grep", "ls", "glob"].includes(toolName) && input.path !== undefined) {
     input.path = guardedPiPath(cwd, input.path, toolName === "read");
   }

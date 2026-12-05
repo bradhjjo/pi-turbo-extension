@@ -119,7 +119,7 @@ it("adds at most four lines using only active tools", () => {
   expect(section).not.toMatch(/grep|code_exec|editMany/);
 });
 
-it("guards direct and nested tool calls with the same policy", () => {
+it("guards direct and nested file tool calls with the same policy", () => {
   const extension = harness();
   const read: ToolCallEvent = { type: "tool_call", toolCallId: "1", toolName: "read", input: { path: ".env" } };
   expect(extension.event("tool_call", read)).toMatchObject({ block: true });
@@ -128,11 +128,20 @@ it("guards direct and nested tool calls with the same policy", () => {
   for (const path of ["@.env", "~/elsewhere", "@/outside"]) {
     expect(extension.event("tool_call", { ...read, input: { path } })).toMatchObject({ block: true });
   }
-  expect(extension.event("tool_call", { ...read, toolName: "bash", input: { command: "echo ok & rm -rf /" } }))
-    .toMatchObject({ block: true });
-  const safe = { ...read, toolName: "bash", input: { command: "git status -sb; printenv JAVA_HOME" } };
-  expect(extension.event("tool_call", safe)).toBeUndefined();
-  expect(safe.input.command).toBe("git --no-pager --no-optional-locks -c core.fsmonitor=false status -sb; printenv JAVA_HOME");
+});
+
+it.each([
+  ["bash", "git status --short --branch; command -v java; command -v gradle"],
+  ["bash", "./gradlew :app:compileDebugKotlin -q"],
+  ["bash", "./gradlew :app:testDebugUnitTest -q"],
+  ["bash", "git add -- app/src/main/java/com/jeffarese/rexmobile/ui/ChatView.kt"],
+  ["bash", "printf '%s\\n' \"$(pwd)\" > result.txt\ncat result.txt"],
+  ["powershell", "Get-Command java; Get-Command gradle"],
+])("passes %s commands through to Pi unchanged: %s", (toolName, command) => {
+  const extension = harness();
+  const call = { type: "tool_call", toolName, toolCallId: "1", input: { command } };
+  expect(extension.event("tool_call", call)).toBeUndefined();
+  expect(call.input.command).toBe(command);
 });
 
 it("redacts and spools oversized text and structured output for nested callers", async () => {
