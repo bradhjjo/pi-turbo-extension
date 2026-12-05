@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -22,6 +22,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(process.cwd(), ".tmp", "code-"));
   vi.stubEnv("TMPDIR", join(process.cwd(), ".tmp"));
   vi.stubEnv("PI_TURBO_WARM", "0");
+  vi.stubEnv("PI_TURBO_SHELL_ALLOW", "");
 });
 afterEach(async () => {
   disposeWarmWorkers();
@@ -109,6 +110,18 @@ it("returns ShellGuard refusals and empty stdout through nothrow", async () => {
       result: { stdout: "", stderr: expect.stringContaining("Shell command is blocked"), exitCode: 126 },
       text: "",
     },
+  });
+});
+
+it("runs Git status and reads build environment paths in a single shell call", async () => {
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+  await writeFile(join(root, "app.txt"), "app");
+  const names = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "GRADLE_USER_HOME"];
+  const values = ["/opt/android", "/opt/android-sdk", "/opt/jdk", "/opt/gradle"];
+  names.forEach((name, i) => vi.stubEnv(name, values[i]));
+  const output = await runCodeExec(root, `return await bash("git status --short --branch; printenv ${names.join(" ")}")`);
+  expect(output).toMatchObject({
+    result: { stdout: `## No commits yet on main\n?? app.txt\n${values.join("\n")}\n`, stderr: "", exitCode: 0 },
   });
 });
 

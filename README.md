@@ -135,20 +135,21 @@ Measured side-by-side across 50 unique tasks (10 workload categories x 5 rounds,
 ## Security Model & Guards
 
 - **PathGuard (`src/guards.ts`)**: Enforces workspace root containment across direct and symlink-resolved paths. Blocks `.git`, `.env*`, `.ssh`, `.aws`, `.kube`, `.docker`, `credentials`, `.npmrc`, `.pypirc`, `.netrc`, `*.tfstate*`, `*secret*`, `*.pem`, `*.key`, parent traversal (`..`), and Windows ADS (`:`). Allows read-only access to the user's own `pi-turbo-spool/out-*.log` files while blocking writes.
-- **ShellGuard (`src/guards.ts`)**: Strict allowlist of safe read-only/text commands, blocks command substitution, multiline scripts, background `&`, and file redirections (`>`, `>>`, `&>`, `<`) while preserving FD duplication (`2>&1`, `1>&2`, `>&2`). Fail-closed on Windows if POSIX Bash is unavailable.
+- **ShellGuard (`src/guards.ts`)**: Allows read-only text commands, `git status` with common status flags, and `printenv` with explicit names from `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `JAVA_HOME`, and `GRADLE_USER_HOME`. Blocks command substitution, multiline scripts, background `&`, and file redirections (`>`, `>>`, `&>`, `<`) while preserving FD duplication (`2>&1`, `1>&2`, `>&2`). Fail-closed on Windows if POSIX Bash is unavailable.
 - **DLP & Spooling (`src/dlp-spool.ts`)**: Masks Google/AWS/GitHub/OpenAI keys, Bearer/JWT tokens, and PEM private keys with deterministic `[REDACTED:<RULE>:<hash8>]` tags **before** writing anything to disk. Outputs exceeding `8 KiB` are spooled to `os.tmpdir()/pi-turbo-spool/` (`0600`, max `1 MiB`, 1-hour expiry) and replaced with guaranteed valid `<= 8 KiB` JSON.
 
 ---
 
 ## Configuration (Environment Variables)
 
-All features are enabled by default. Set any variable to `0` to disable:
+All feature toggles are enabled by default. Set a feature toggle to `0` to disable it.
 
 | Variable | Effect |
 | --- | --- |
 | `PI_TURBO_BATCH_TOOLS` | Register `glob`, `grep`, `readMany`, `editMany` |
 | `PI_TURBO_CODE_EXEC` | Register `code_exec` QuickJS sandbox |
 | `PI_TURBO_GUARD` | Enable `tool_call` PathGuard / ShellGuard hook |
+| `PI_TURBO_SHELL_ALLOW` | Comma-separated executable names to trust with their own options and operands, such as `npm,gradle`. Applies to both the `bash` hook and `code_exec`. |
 | `PI_TURBO_DLP` | Enable `tool_result` DLP masking & spooling hook |
 | `PI_TURBO_PROMPT` | Inject concise active-tool speed directives via `before_agent_start` |
 | `PI_TURBO_WARM` | Pre-warm single-use standby workers (1 per workspace, max 2 LRU, 30 s TTL) |
@@ -159,6 +160,6 @@ All features are enabled by default. Set any variable to `0` to disable:
 
 ```sh
 npm run check   # tsc --noEmit (0 errors)
-npm test        # 5 Vitest suites, 103/103 tests passing
+npm test        # run the Vitest suites
 npm run build   # esbuild bundle -> dist/index.js
 ```

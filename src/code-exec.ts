@@ -13,7 +13,7 @@ import { Type } from "typebox";
 import type { QuickJS as QuickJSVM } from "quickjs-wasi";
 import { createBatchTools, type EditItem } from "./batch-tools.js";
 import { formatCodeExecOutput, type CodeExecOutput, type Json } from "./dlp-spool.js";
-import { findPosixBash, guardPath, guardShell } from "./guards.js";
+import { buildEnvironmentNames, findPosixBash, guardPath, guardShell } from "./guards.js";
 
 export const MAX_CAPABILITY_CALLS = 500;
 export const MAX_CODE_BYTES = 32768;
@@ -437,16 +437,17 @@ export function disposeWarmWorkers(): void {
 }
 
 function shell(root: string, command: string, signal: AbortSignal): Promise<ShellResult> {
-  try { guardShell(command, root); } catch (error) {
+  try { command = guardShell(command, root); } catch (error) {
     return Promise.resolve({ stdout: "", stderr: String(error), exitCode: 126 });
   }
   signal.throwIfAborted();
   const executable = findPosixBash();
   return new Promise((resolve, reject) => {
     const windows = process.platform === "win32";
-    const env = windows
+    const env: NodeJS.ProcessEnv = windows
       ? { PATH: join(executable, ".."), SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR }
       : { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
+    for (const name of buildEnvironmentNames) env[name] = process.env[name];
     const child = spawn(executable, ["--noprofile", "--norc", "-o", "pipefail", "-c", command], {
       cwd: root, env, detached: !windows, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
     });

@@ -35,7 +35,7 @@ function enforceToolCall(event: ToolCallEvent, cwd: string): void {
   if (toolName === "powershell") throw new GuardError("A guarded POSIX shell is required");
   if (toolName === "bash") {
     if (process.platform === "win32") findPosixBash();
-    guardShell(input.command as string, cwd);
+    input.command = guardShell(input.command as string, cwd);
   }
   if (["read", "write", "edit", "find", "grep", "ls", "glob"].includes(toolName) && input.path !== undefined) {
     input.path = guardedPiPath(cwd, input.path, toolName === "read");

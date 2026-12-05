@@ -46,6 +46,21 @@ describe("PathGuard", () => {
 });
 
 describe("ShellGuard", () => {
+  it("permits read-only Git status and named build environment lookups in command chains", () => {
+    const git = "git --no-pager --no-optional-locks -c core.fsmonitor=false";
+    expect(guardShell("git status --short --branch; printenv ANDROID_HOME ANDROID_SDK_ROOT JAVA_HOME GRADLE_USER_HOME", root))
+      .toBe(`${git} status --short --branch; printenv ANDROID_HOME ANDROID_SDK_ROOT JAVA_HOME GRADLE_USER_HOME`);
+    expect(guardShell("'git' status -sb | wc -l && git status --porcelain=v2", root))
+      .toBe(`'git'${git.slice(3)} status -sb | wc -l && ${git} status --porcelain=v2`);
+  });
+
+  it.each([
+    "git", "git -C ../ status", "git status -- .env", "git reset --hard", "git status; printenv",
+    "printenv | grep JAVA_HOME", "printenv JAVA_HOME OPENAI_API_KEY", "printenv --null JAVA_HOME",
+  ])("rejects unsupported Git and environment queries: %s", (command) => {
+    expect(() => guardShell(command, root)).toThrow();
+  });
+
   it("opts in executable names without relaxing token or path guards", () => {
     expect(() => guardShell("npm test", root)).toThrow("Shell command is blocked");
     vi.stubEnv("PI_TURBO_SHELL_ALLOW", " npm,git,dev-tool_2.0,./bad,not valid ");

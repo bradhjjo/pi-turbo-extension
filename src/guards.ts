@@ -89,7 +89,7 @@ export function guardPath(workspaceRoot: string, input: string): string {
   return current;
 }
 
-type Token = { value: string; operator?: boolean; quoted?: boolean };
+type Token = { value: string; end: number; operator?: boolean };
 
 function shellTokens(command: string): Token[] {
   const tokens: Token[] = [];
@@ -97,8 +97,8 @@ function shellTokens(command: string): Token[] {
   let quote = "";
   let active = false;
   let quoted = false;
-  const flush = () => {
-    if (active) tokens.push({ value: word, quoted });
+  const flush = (end: number) => {
+    if (active) tokens.push({ value: word, end });
     word = "";
     active = false;
     quoted = false;
@@ -128,15 +128,15 @@ function shellTokens(command: string): Token[] {
     if (quote) {
       word += char;
     } else if (char === " " || char === "\t") {
-      flush();
+      flush(index);
     } else {
       const remaining = command.slice(index);
       const operator = /^(?:&&|\|\||&>>?|>>|>&[12](?!\d)|[|;&<>])/.exec(remaining)?.[0];
       if (operator) {
         if (/^>&/.test(operator) && /^[12]$/.test(word) && !quoted) word = "";
         if (!word && active && !quoted) active = false;
-        flush();
-        tokens.push({ value: operator, operator: true });
+        flush(index);
+        tokens.push({ value: operator, operator: true, end: index + operator.length });
         index += operator.length - 1;
       } else {
         if (/[*?\[\]{}()~#!]/.test(char)) throw new GuardError("Shell expansion or control syntax is blocked");
@@ -146,7 +146,7 @@ function shellTokens(command: string): Token[] {
     }
   }
   if (quote) throw new GuardError("Unclosed shell quote");
-  flush();
+  flush(command.length);
   return tokens;
 }
 
@@ -158,7 +158,10 @@ const shellCommands = new Map<string, RegExp>([
   ["cut", /^-[bcdfnsz]$/], ["tr", /^-[cdst]+$/], ["grep", /^-[EFGcinovwx]+$/],
 ]);
 
-export function guardShell(command: string, workspaceRoot = "."): void {
+export const buildEnvironmentNames = new Set(["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "GRADLE_USER_HOME"]);
+const gitStatusOption = /^(?:-[sb]+|-u(?:no|normal|all)?|--(?:short|branch|long|show-stash|(?:no-)?ahead-behind|porcelain(?:=v[12])?|untracked-files(?:=(?:no|normal|all))?))$/;
+
+export function guardShell(command: string, workspaceRoot = "."): string {
   if (typeof command !== "string" || !command.trim()) throw new GuardError("A shell command is required");
   const tokens = shellTokens(command);
   const extraCommands = new Set((process.env.PI_TURBO_SHELL_ALLOW ?? "").split(",")
@@ -167,11 +170,20 @@ export function guardShell(command: string, workspaceRoot = "."): void {
   let operand = 0;
   let optionValue = false;
   let options = true;
+  let gitEnd = 0;
+  const gitCommands: number[] = [];
+  const finishCommand = () => {
+    if (!executable || optionValue) throw new GuardError("Incomplete shell command");
+    if (extraCommands.has(executable)) return;
+    if (executable === "git" && operand === 0) throw new GuardError("Use git status to inspect the working tree");
+    if (executable === "printenv" && operand === 0) throw new GuardError("Specify a build environment variable for printenv");
+  };
   for (const token of tokens) {
     const { value, operator } = token;
     if (operator) {
       if (!executable || optionValue || value === "&") throw new GuardError("Unsafe shell control operator");
       if (/^(?:&&|\|\||\||;)$/.test(value)) {
+        finishCommand();
         executable = "";
         operand = 0;
         options = true;
@@ -181,12 +193,30 @@ export function guardShell(command: string, workspaceRoot = "."): void {
       continue;
     }
     if (!executable) {
-      if (!shellCommands.has(value) && !extraCommands.has(value)) throw new GuardError("Shell command is blocked");
+      if (value !== "git" && value !== "printenv" && !shellCommands.has(value) && !extraCommands.has(value)) {
+        throw new GuardError("Shell command is blocked");
+      }
       executable = value;
+      if (value === "git") gitEnd = token.end;
       continue;
     }
     if (extraCommands.has(executable)) {
       if (!value.startsWith("-") && (value.startsWith(".") || /[\\/]/.test(value))) guardPath(workspaceRoot, value);
+      continue;
+    }
+    if (executable === "git") {
+      if (operand === 0) {
+        if (value !== "status") throw new GuardError("Only git status is allowed by default");
+        gitCommands.push(gitEnd);
+      } else if (!gitStatusOption.test(value)) {
+        throw new GuardError("Git status argument is blocked");
+      }
+      operand++;
+      continue;
+    }
+    if (executable === "printenv") {
+      if (!buildEnvironmentNames.has(value)) throw new GuardError("Only Android, Java and Gradle path variables are allowed for printenv by default");
+      operand++;
       continue;
     }
     if (optionValue) {
@@ -210,7 +240,12 @@ export function guardShell(command: string, workspaceRoot = "."): void {
       operand++;
     }
   }
-  if (!executable || optionValue) throw new GuardError("Incomplete shell command");
+  finishCommand();
+  // Avoid optional index writes and execution of a configured pager or filesystem monitor.
+  for (const end of gitCommands.reverse()) {
+    command = command.slice(0, end) + " --no-pager --no-optional-locks -c core.fsmonitor=false" + command.slice(end);
+  }
+  return command;
 }
 
 export function findPosixBash(): string {

@@ -30,6 +30,7 @@ beforeEach(async () => {
   vi.stubEnv("TMPDIR", root);
   vi.stubEnv("TEMP", root);
   vi.stubEnv("TMP", root);
+  vi.stubEnv("PI_TURBO_SHELL_ALLOW", "");
   for (const toggle of ["BATCH_TOOLS", "CODE_EXEC", "GUARD", "DLP", "PROMPT", "WARM"]) vi.stubEnv("PI_TURBO_" + toggle, "1");
 });
 afterEach(async () => {
@@ -129,6 +130,9 @@ it("guards direct and nested tool calls with the same policy", () => {
   }
   expect(extension.event("tool_call", { ...read, toolName: "bash", input: { command: "echo ok & rm -rf /" } }))
     .toMatchObject({ block: true });
+  const safe = { ...read, toolName: "bash", input: { command: "git status -sb; printenv JAVA_HOME" } };
+  expect(extension.event("tool_call", safe)).toBeUndefined();
+  expect(safe.input.command).toBe("git --no-pager --no-optional-locks -c core.fsmonitor=false status -sb; printenv JAVA_HOME");
 });
 
 it("redacts and spools oversized text and structured output for nested callers", async () => {
